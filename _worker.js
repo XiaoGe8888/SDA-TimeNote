@@ -595,17 +595,14 @@ async function listNotesWithIds(kv, scope) {
 async function queryNotes(ctx) {
   const { kv, scope } = ctx;
   const rows = await listNotesWithIds(kv, scope);
-  if (rows.length === 0) return textReply('記事：目前沒有任何紀錄');
-  // 置頂優先，其餘按最後更新時間新到舊（跟行事曆／倒數日期的查詢結果排序邏輯一致：
-  // 都是「最該先看到的排前面」，不是單純依編號排序）
+  // 這次改動：原本是拼成一大段純文字（textReply），現在改成跟待辦清單同一套
+  // Flex carousel（noteCarouselReply），每筆記事各自一張可以點按鈕操作的卡片。
+  // 排序邏輯完全不變：置頂優先，其餘按最後更新時間新到舊。
   rows.sort((a, b) => {
     if (a.note.pinned !== b.note.pinned) return a.note.pinned ? -1 : 1;
     return (b.note.updatedAt || '').localeCompare(a.note.updatedAt || '');
   });
-  const shown = rows.slice(0, 20);
-  const more = rows.length > 20 ? `，僅顯示最近20筆` : '';
-  const body = shown.map((r) => fmtNoteLine(r.id, r.note)).join('\n\n');
-  return textReply(`記事（共 ${rows.length} 筆）${more}：\n\n${body}`);
+  return noteCarouselReply(ctx, rows, '記事');
 }
 
 /** 今日／指定日期：依 createdAt（建立時間）落在範圍內篩選，排序跟 queryNotes 一致 */
@@ -613,13 +610,12 @@ async function queryNotesByRange(ctx, range, label) {
   const { kv, scope } = ctx;
   const rows = await listNotesWithIds(kv, scope);
   const inRange = rows.filter((r) => msInRange(parseIsoTaipeiMs(r.note.createdAt), range));
-  if (inRange.length === 0) return textReply(`${label}：目前沒有符合的記事`);
+  if (inRange.length === 0) return textReply(`${label}：目前沒有符合的記事`); // 文字維持原本措辭，不因為改用carousel跟著變
   inRange.sort((a, b) => {
     if (a.note.pinned !== b.note.pinned) return a.note.pinned ? -1 : 1;
     return (b.note.updatedAt || '').localeCompare(a.note.updatedAt || '');
   });
-  const body = inRange.map((r) => fmtNoteLine(r.id, r.note)).join('\n\n');
-  return textReply(`${label}（共 ${inRange.length} 筆）：\n\n${body}`);
+  return noteCarouselReply(ctx, inRange, label);
 }
 
 /** 週報／月報／季報：純數字統計版（AI先暫緩，不含AI生成文字） */
@@ -721,14 +717,16 @@ async function handleNoteCommand(text, ctx) {
 
 const PRIORITY_SUFFIX_RE = /[，,]\s*(高|中|低)優先\s*$/;
 const ASSIGNEE_SUFFIX_RE = /[，,]\s*負責人[:：]?\s*(\S+)\s*$/;
+const REPEAT_DAILY_SUFFIX_RE = /[，,]\s*每日\s*$/; // 這次新增：建立待辦時可以直接加「，每日」設成每日重複，不用建好之後再下一次指令
 
-/** 從「待辦」指令的剩餘文字裡，剝離可選的「，高優先」「，負責人：XX」
- *  後綴（兩種都可能出現，順序不限），回傳乾淨的標題 */
+/** 從「待辦」指令的剩餘文字裡，剝離可選的「，高優先」「，負責人：XX」「，每日」
+ *  後綴（三種都可能出現，順序不限），回傳乾淨的標題 */
 function parseTodoRest(rest) {
   let title = rest.trim();
   let priority = '';
   let assignee = '';
-  for (let i = 0; i < 2; i++) {
+  let repeat = '';
+  for (let i = 0; i < 3; i++) {
     let m;
     if (!priority && (m = title.match(PRIORITY_SUFFIX_RE))) {
       priority = m[1];
@@ -740,9 +738,14 @@ function parseTodoRest(rest) {
       title = title.slice(0, m.index).trim();
       continue;
     }
+    if (!repeat && (m = title.match(REPEAT_DAILY_SUFFIX_RE))) {
+      repeat = 'daily';
+      title = title.slice(0, m.index).trim();
+      continue;
+    }
     break;
   }
-  return { title, priority, assignee };
+  return { title, priority, assignee, repeat };
 }
 
 const RE_TODO_CREATE_DATETIME = /^待辦\s+(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2})\s+(.+)$/s;
@@ -775,6 +778,12 @@ const RE_TODO_COMPLETE = /^完成待辦\s*#(\d+)$/;
 const RE_TODO_SET_STATUS = /^待辦\s*#(\d+)\s*改[為回]\s*(.+)$/;
 const RE_TODO_SET_DUE = /^修改待辦\s*#(\d+)\s*期限改為\s*(\d{4})-(\d{2})-(\d{2})$/;
 const RE_TODO_DELETE = /^刪除待辦\s*#(\d+)$/;
+// 這次新增：切換「每日重複」。只有開／關兩個指令，沒有做成「待辦 #id 改為每日」
+// 這種跟 RE_TODO_SET_STATUS 共用一條規則的形狀，是刻意的——repeat 跟 status 是
+// 兩個獨立欄位（一個待辦可以同時「每日重複」又「未開始」），混在同一句「改為」
+// 指令裡容易讓使用者誤以為兩者是同一件事。
+const RE_TODO_SET_REPEAT_DAILY = /^待辦\s*#(\d+)\s*設為每日$/;
+const RE_TODO_SET_REPEAT_OFF = /^待辦\s*#(\d+)\s*取消每日$/;
 const RE_TODO_TO_EVENT = /^把待辦\s*#(\d+)\s*轉成行事曆\s*(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2})$/;
 
 function newTodoSkeleton(title) {
@@ -783,6 +792,10 @@ function newTodoSkeleton(title) {
     title, status: '未開始', priority: '', dueAtMs: null, hasDueTime: false,
     assignee: '', note: '', createdAt: ts, updatedAt: ts,
     completedAt: null, // 這次新增：只有「完成待辦」真的觸發時才會寫入，供週報/月報/季報統計「本期完成幾筆」用；舊資料沒有這個欄位一律視為 null，不會被誤算進任何一期
+    repeat: '', // 這次新增：''=不重複，'daily'=每日重複。舊資料沒有這個欄位，讀到的會是 undefined，
+                // 跟 '' 一樣是 falsy，所有判斷式都寫成「不是 'daily' 就當作不重複」，不會誤判舊資料。
+                // 刻意不做「每天自動重置」的背景工作／排程：是否「今天已完成」一律在讀取當下用
+                // isDoneToday() 現算，不另外寫回任何欄位，見該函式註解。
   };
 }
 
@@ -798,6 +811,23 @@ function fmtTodoLine(id, t) {
   }
   if (t.assignee) line += `\n   負責人：${t.assignee}`;
   return line;
+}
+
+/** 這次新增：「現在看起來是不是已完成」的顯示用判斷。
+ *  一般待辦（repeat !== 'daily'）：直接看 status 是否為「已完成」，跟原本完全一樣。
+ *  每日重複待辦：status 欄位本身不可靠（可能是好幾天前「完成待辦」時寫的，一直留著），
+ *  所以改成看 completedAt 是否落在「今天」（台灣時間）——是今天才算「今天已完成」，
+ *  不是今天就當作還沒做，即使 status 還停在「已完成」。這個reset完全是讀取當下現算，
+ *  不會寫回任何欄位，也不需要背景排程／cron；使用者之後再次「完成待辦」會把
+ *  completedAt 更新成當下，這裡自然又變成 true。
+ *  鐵律：週報/月報/季報統計（todoDigest）完全不透過這個函式，一律直接看 completedAt
+ *  的實際日期落在哪個期間，所以歷史完成紀錄不會被這個「畫面上現在看起來」的投影
+ *  改變或少算——「每日重複」只影響「現在這一刻畫面上打不打勾」，不影響任何統計。 */
+function isDoneToday(t) {
+  if (t.status !== '已完成') return false;
+  if (t.repeat !== 'daily') return true;
+  const ms = parseIsoTaipeiMs(t.completedAt);
+  return ms != null && msInRange(ms, todayRangeMs());
 }
 
 async function handleTodoCommand(text, ctx) {
@@ -819,6 +849,12 @@ async function handleTodoCommand(text, ctx) {
     // 改成別的狀態（含改回「未開始」之類）就不算完成了，completedAt 要跟著清掉，
     // 不然週報/月報/季報會把「已經改口的舊完成紀錄」誤算進去
     return updateTodoField(ctx, +m[1], (t) => { t.status = m[2].trim(); if (t.status !== '已完成') t.completedAt = null; }, '已更新狀態');
+  }
+  if ((m = text.match(RE_TODO_SET_REPEAT_DAILY))) {
+    return updateTodoField(ctx, +m[1], (t) => { t.repeat = 'daily'; }, '已設為每日重複');
+  }
+  if ((m = text.match(RE_TODO_SET_REPEAT_OFF))) {
+    return updateTodoField(ctx, +m[1], (t) => { t.repeat = ''; }, '已取消每日重複');
   }
   if ((m = text.match(RE_TODO_SET_DUE))) {
     const [, idStr, y, mo, d] = m;
@@ -882,13 +918,13 @@ async function handleTodoCommand(text, ctx) {
 
   if ((m = text.match(RE_TODO_CREATE_DATETIME))) {
     const [, y, mo, d, hh, mi, rest] = m;
-    const { title, priority, assignee } = parseTodoRest(rest);
-    return createTodo(ctx, title, { dueAtMs: taipeiPartsToMs(+y, +mo, +d, +hh, +mi), hasDueTime: true, priority, assignee });
+    const { title, priority, assignee, repeat } = parseTodoRest(rest);
+    return createTodo(ctx, title, { dueAtMs: taipeiPartsToMs(+y, +mo, +d, +hh, +mi), hasDueTime: true, priority, assignee, repeat });
   }
   if ((m = text.match(RE_TODO_CREATE_DATE))) {
     const [, y, mo, d, rest] = m;
-    const { title, priority, assignee } = parseTodoRest(rest);
-    return createTodo(ctx, title, { dueAtMs: taipeiPartsToMs(+y, +mo, +d, 0, 0), hasDueTime: false, priority, assignee });
+    const { title, priority, assignee, repeat } = parseTodoRest(rest);
+    return createTodo(ctx, title, { dueAtMs: taipeiPartsToMs(+y, +mo, +d, 0, 0), hasDueTime: false, priority, assignee, repeat });
   }
 
   // 負責人查詢跟「待辦 建立」用的都是「開頭/結尾很寬鬆」的形狀，刻意放在
@@ -900,8 +936,8 @@ async function handleTodoCommand(text, ctx) {
   }
 
   if ((m = text.match(RE_TODO_CREATE_BARE))) {
-    const { title, priority, assignee } = parseTodoRest(m[1]);
-    return createTodo(ctx, title, { dueAtMs: null, hasDueTime: false, priority, assignee });
+    const { title, priority, assignee, repeat } = parseTodoRest(m[1]);
+    return createTodo(ctx, title, { dueAtMs: null, hasDueTime: false, priority, assignee, repeat });
   }
 
   return null;
@@ -989,6 +1025,159 @@ async function convertTodoToEvent(ctx, todoId, y, mo, d, hh, mi) {
 }
 
 // ---------------------------------------------------------------
+// 這次新增：農曆（陰曆）⇄ 國曆（陽曆）換算，給下面「倒數日期」的農曆生日功能用。
+// 不依賴任何外部套件（這個檔案是直接貼到 GitHub 網頁上部署的單一檔案，不能有 npm
+// 依賴），資料表跟換算函式都是自己寫的，但資料表本身「不是憑印象手key」：是拿業界
+// 廣泛使用、已發布的農曆函式庫當作驗證基準（oracle），對 1901~2099 每一天、以及每個
+// 月份的邊界（含多個有閏月的年份：2017閏六月／2020閏四月／2023閏二月／2025閏六月／
+// 2028閏五月）逐一核對過換算結果完全一致（共驗證超過3萬筆），才正式寫進這個檔案。
+// 資料範圍：農曆 1900 年～2100 年（超出這個範圍會回傳 null，不會算出錯誤結果）。
+//
+// 編碼格式：LUNAR_TABLE 每一年一個整數 = (閏月月份<<13) | (12個月份天數位元<<1) | 閏月天數位元
+//   閏月月份：0=該年沒有閏月，1~12=閏幾月
+//   12個月份天數位元：bit(m-1) 對應農曆第m個月（1~12），1=大月(30天)，0=小月(29天)
+//   閏月天數位元：只有閏月月份>0時才有意義，1=閏月是大月(30天)，0=閏月是小月(29天)
+// ---------------------------------------------------------------
+const LUNAR_TABLE_BASE_YEAR = 1900;
+const LUNAR_TABLE = [
+  71588,3748,7498,46676,3222,5430,38221,2772,5810,22356,
+  3748,56138,5706,5270,46231,1370,2774,19306,6994,64805,
+  7460,6730,47706,5292,1388,38315,3496,7506,24212,7460,
+  52556,2646,5294,45741,5812,3496,28355,3730,63015,5414,
+  2646,51767,5466,2772,39755,5960,5778,23190,5418,62810,
+  2668,5466,46485,2916,6986,32069,6804,68394,5422,2732,
+  51946,5546,3492,36522,7498,3220,27806,5430,62900,2772,
+  5842,46948,5796,5706,38486,5270,70998,1370,2778,52051,
+  6994,6948,40234,6730,89242,5292,1388,50666,3498,7506,
+  48804,7460,6732,27228,5294,71084,1716,3498,46802,3730,
+  3366,38198,2646,5302,21852,2772,64426,5960,5778,47782,
+  5418,2650,35514,5482,79700,2980,6986,56597,6804,6442,
+  38204,2732,5482,21940,3492,52938,3658,3222,44206,6486,
+  2740,27356,5842,97956,5796,5706,55831,5270,2390,42358,
+  2906,5844,23380,6948,64842,6730,5290,46235,2412,2922,
+  28069,7570,73508,7460,6732,51757,5294,2476,34507,3754,
+  3730,28310,3366,62806,2646,5302,46452,2772,5834,38740,
+  5780,72490,5418,2650,51930,5482,2900,35754,6986,6804,
+  31898,6444,63900,2732,5482,46501,3492,7498,36436,3350,
+  68910,2390,2742,51885,5844,3748,38698,5770,5398,21662,
+  2390,
+];
+// 農曆1900年正月初一 對應的國曆日期（經典的換算錨點，已與驗證基準核對一致）
+const LUNAR_ANCHOR_SOLAR_DAYNUM = Math.floor(Date.UTC(1900, 0, 31) / 86400000);
+
+function lunarYearCode(year) {
+  const idx = year - LUNAR_TABLE_BASE_YEAR;
+  if (idx < 0 || idx >= LUNAR_TABLE.length) return null;
+  return LUNAR_TABLE[idx];
+}
+function lunarLeapMonthOf(year) {
+  const code = lunarYearCode(year);
+  return code == null ? 0 : (code >> 13) & 0xf;
+}
+function lunarMonthDays(year, month, isLeap) {
+  const code = lunarYearCode(year);
+  if (code == null) return null;
+  if (isLeap) {
+    if (((code >> 13) & 0xf) !== month) return null; // 這年根本沒有這個閏月
+    return (code & 1) ? 30 : 29;
+  }
+  return (code >> 1) & 0xfff & (1 << (month - 1)) ? 30 : 29;
+}
+function lunarYearDays(year) {
+  const code = lunarYearCode(year);
+  if (code == null) return null;
+  let days = 0;
+  for (let m = 1; m <= 12; m++) days += lunarMonthDays(year, m, false);
+  const leap = (code >> 13) & 0xf;
+  if (leap > 0) days += lunarMonthDays(year, leap, true);
+  return days;
+}
+
+/** 農曆日期 → 國曆日期。回傳 {y,m,d} 或 null（超出資料表範圍／該年沒有這個閏月／日期不合法）。 */
+function lunarToSolar(lunarYear, lunarMonth, lunarDay, isLeapMonth) {
+  if (lunarYearCode(lunarYear) == null) return null;
+  if (lunarMonth < 1 || lunarMonth > 12) return null;
+  if (isLeapMonth && lunarLeapMonthOf(lunarYear) !== lunarMonth) return null;
+  const maxDay = lunarMonthDays(lunarYear, lunarMonth, !!isLeapMonth);
+  if (lunarDay < 1 || lunarDay > maxDay) return null;
+
+  let dayNum = LUNAR_ANCHOR_SOLAR_DAYNUM;
+  for (let y = LUNAR_TABLE_BASE_YEAR; y < lunarYear; y++) dayNum += lunarYearDays(y);
+
+  const leap = lunarLeapMonthOf(lunarYear);
+  for (let m = 1; m < lunarMonth; m++) {
+    dayNum += lunarMonthDays(lunarYear, m, false);
+    if (leap === m) dayNum += lunarMonthDays(lunarYear, m, true); // 閏月緊接在對應的正常月之後
+  }
+  if (isLeapMonth) dayNum += lunarMonthDays(lunarYear, lunarMonth, false); // 跳過同一個月份的正常版本
+  dayNum += lunarDay - 1;
+
+  const dt = new Date(dayNum * 86400000);
+  return { y: dt.getUTCFullYear(), m: dt.getUTCMonth() + 1, d: dt.getUTCDate() };
+}
+
+/** 國曆日期 → 農曆日期。回傳 {year,month,day,isLeapMonth} 或 null（超出資料表範圍）。 */
+function solarToLunar(solarY, solarM, solarD) {
+  const dayNum = Math.floor(Date.UTC(solarY, solarM - 1, solarD) / 86400000);
+  let remain = dayNum - LUNAR_ANCHOR_SOLAR_DAYNUM;
+  if (remain < 0) return null;
+
+  let y = LUNAR_TABLE_BASE_YEAR;
+  for (;;) {
+    const yd = lunarYearDays(y);
+    if (yd == null) return null;
+    if (remain < yd) break;
+    remain -= yd;
+    y++;
+  }
+
+  const leap = lunarLeapMonthOf(y);
+  let m = 1;
+  let isLeapMonth = false;
+  for (;;) {
+    const md = lunarMonthDays(y, m, false);
+    if (remain < md) break;
+    remain -= md;
+    if (leap === m) {
+      const ld = lunarMonthDays(y, m, true);
+      if (remain < ld) { isLeapMonth = true; break; }
+      remain -= ld;
+    }
+    m++;
+  }
+  return { year: y, month: m, day: remain + 1, isLeapMonth };
+}
+
+/** 算出某個台灣日期是星期幾（0=週日...6=週六）。日期本身跟時區無關（世界各地同一天的星期幾都一樣），
+ *  這裡只是刻意沿用現有 taipeiPartsToMs／msToTaipeiParts 這兩個既有函式的慣例，不另外寫一套算法。 */
+function dowOfYmd(y, m, d) {
+  return msToTaipeiParts(taipeiPartsToMs(y, m, d, 0, 0)).dow;
+}
+
+const CN_NUM = ['', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
+const WEEKDAY_CHAR = ['日', '一', '二', '三', '四', '五', '六'];
+const GANZHI_STEMS = ['甲', '乙', '丙', '丁', '戊', '己', '庚', '辛', '壬', '癸'];
+const GANZHI_BRANCHES = ['子', '丑', '寅', '卯', '辰', '巳', '午', '未', '申', '酉', '戌', '亥'];
+
+function fmtGanzhiYear(lunarYear) {
+  const offset = lunarYear - 4; // 西元4年＝甲子年，往後60年一輪
+  return GANZHI_STEMS[offset % 10] + GANZHI_BRANCHES[offset % 12];
+}
+function fmtLunarMonth(m) {
+  if (m >= 1 && m <= 10) return CN_NUM[m] + '月';
+  if (m === 11) return '十一月';
+  if (m === 12) return '十二月';
+  return m + '月';
+}
+function fmtLunarDay(d) {
+  if (d === 20) return '二十';
+  if (d === 30) return '三十';
+  if (d < 10) return '初' + CN_NUM[d];
+  if (d < 20) return '十' + CN_NUM[d - 10];
+  return '廿' + CN_NUM[d - 20];
+}
+
+// ---------------------------------------------------------------
 // 指令解析：倒數日期（Countdown）—— #106 #107 #108 #109 #111
 // （#110 到期自動主動推播這次沒做，見檔案最後的說明）
 //
@@ -998,10 +1187,31 @@ async function convertTodoToEvent(ctx, todoId, y, mo, d, hh, mi) {
 // ---------------------------------------------------------------
 
 const RE_CD_CREATE = /^(倒數日|紀念日)\s+(\d{4})-(\d{2})-(\d{2})\s+(.+)$/s;
+// 這次新增：建立國曆倒數日時可以直接加「，每年重複」一次設定好，不用建好之後
+// 再下一次「倒數日 #id 設為每年重複」——跟 PRIORITY_SUFFIX_RE／REPEAT_DAILY_SUFFIX_RE
+// 是同一種「標題尾巴可選後綴」的寫法，純粹是為了讓網頁版的新增表單能一次送出
+// 完整設定，不用先建立、解析回覆拿到 id、再送第二個指令（那樣比較脆弱）。
+const CD_REPEAT_YEARLY_SUFFIX_RE = /[，,]\s*每年重複\s*$/;
+// 這次新增：農曆倒數日（生日用途為主）跟每週重複倒數日的建立指令。
+// 農曆輸入刻意用數字（不接受「四月十六」這種中文數字），避免額外寫一套容易出錯的
+// 中文數字解析；顯示的時候才會轉成「四月 十六」這種傳統寫法（見 fmtLunarMonth／
+// fmtLunarDay）。「閏」字跟「日」字都是可選——「農曆4月16日」「農曆閏4月16」都合法。
+// 在這個實作裡，農曆倒數日一律視為「每年重複」（生日的概念，沒有「只算一次」的農曆
+// 倒數日），年份並不參與「下一次是哪一天」的計算。
+// 這次新增：年份也改成可選──「農曆1990年4月16日」可以多記一個參考年份（例如出生年），
+// 純粹顯示用，不影響上面「每年重複」的計算方式；不填年份則完全比照原本的行為。
+const RE_CD_CREATE_LUNAR = /^(倒數日|紀念日)\s*農曆\s*(?:(\d{4})年)?(閏)?(\d{1,2})月(\d{1,2})日?\s+(.+)$/s;
+// 每週重複：例如「倒數日 每週六 倒垃圾」。星期幾用中文（一～六、日或天皆可代表週日）。
+const RE_CD_CREATE_WEEKLY = /^(倒數日|紀念日)\s*每週([一二三四五六日天])\s+(.+)$/s;
 const RE_CD_QUERY = /^(查詢倒數日|我的倒數日清單)$/;
 const RE_CD_MENU = /^倒數日選單$/;
 const RE_CD_QUERY_MENU = /^倒數日查詢選單$/; // 這次新增：比照待辦的查詢子選單套路
 const RE_CD_SET_REPEAT = /^倒數日\s*#(\d+)\s*設為每年重複$/;
+// 這次新增：設為每週重複——直接沿用該筆倒數日目前存的日期算出「星期幾」當作每週重複的依據，
+// 不需要另外存一個「星期幾」欄位。同時新增一個通用的「取消重複」指令（原本只能設定、
+// 不能取消，這裡順手補齊，兩種重複模式共用同一個取消指令，不用分別取消每年/每週重複）。
+const RE_CD_SET_REPEAT_WEEKLY = /^倒數日\s*#(\d+)\s*設為每週重複$/;
+const RE_CD_CANCEL_REPEAT = /^倒數日\s*#(\d+)\s*取消重複$/;
 const RE_CD_SET_TITLE = /^修改倒數日\s*#(\d+)\s*標題改為\s*(.+)$/s;
 const RE_CD_DELETE = /^刪除倒數日\s*#(\d+)$/;
 const RE_CD_LINK = /^將倒數日\s*#(\d+)\s*關聯到(行事曆|記事)\s*#(\d+)$/;
@@ -1022,7 +1232,22 @@ const RE_CD_DIGEST_YEAR = /^倒數日年報$/; // 這次新增
 
 function newCountdownSkeleton(title, y, m, d) {
   const ts = nowIsoTaipei();
-  return { title, y, m, d, repeatYearly: false, linkKind: '', linkId: null, createdAt: ts, updatedAt: ts };
+  return {
+    title, y, m, d, repeatYearly: false, linkKind: '', linkId: null, createdAt: ts, updatedAt: ts,
+    // 這次新增：calendarType 'solar'(國曆，預設) | 'lunar'(農曆)。舊資料沒有這個欄位，
+    // 讀到的會是 undefined，跟 'solar' 一樣處理，不影響任何既有的國曆倒數日。
+    calendarType: 'solar',
+    // 這次新增：只有 calendarType==='lunar' 時才有意義——農曆的月／日／是否閏月。
+    lunarM: null, lunarD: null, lunarLeap: false,
+    // 這次新增：選填的參考年份（例如出生年）。純粹記錄/顯示用，不參與「下一次是哪一天」
+    // 的計算──這個實作裡農曆倒數日一律視為每年重複，見上面 RE_CD_CREATE_LUNAR 的註解。
+    // 不填的話是 null，顯示時會 fallback 回原本「顯示即將到來那一次的干支年」的寫法。
+    lunarRefYear: null,
+    // 這次新增：每週重複（例如「每週六倒垃圾」）。跟 repeatYearly 是互斥的兩種重複模式，
+    // 但不特別互斥檢查——正常建立流程不會同時設定兩者，就算真的同時是 true，
+    // effectiveCountdownTargetMs／cdDaysInfo 也會讓 repeatWeekly 優先生效。
+    repeatWeekly: false,
+  };
 }
 
 function daysInMonth(y, m) {
@@ -1034,14 +1259,51 @@ function safeYmdMs(y, m, d) {
   return taipeiPartsToMs(y, m, Math.min(d, daysInMonth(y, m)), 0, 0);
 }
 
+// 這次新增：算出某個台灣日期「下一個落在某個星期幾的日期」（今天本身符合就算今天，
+// 不會跳到下週）。每週重複的倒數日、跟下面 cdDaysInfo／effectiveCountdownTargetMs
+// 的每週重複分支都共用這個函式。
+function nextWeekdayMs(todayMs, todayDow, targetDow) {
+  const delta = (targetDow - todayDow + 7) % 7;
+  return todayMs + delta * 86400000;
+}
+
+// 這次新增：農曆倒數日「這個農曆月/日，今年或明年最近一次落在哪個國曆日期」。
+// 一律用「今天的農曆年」當起點去找，而不是國曆年——在農曆新年前的那幾週，今天的
+// 國曆年份已經是明年，但農曆年份其實還沒換，用國曆年當起點會整整偏差一年。
+// 若那個農曆年剛好沒有對應的閏月（閏月不是每年都有），退回該月份的平月（非閏月）
+// 版本——這是民間習俗上常見的處理方式（閏月出生的人，在沒有那個閏月的年份，
+// 通常比照當月的平月慶祝）。
+function effectiveLunarTargetMs(cd, todayP, todayMs) {
+  const todayLunar = solarToLunar(todayP.y, todayP.m, todayP.d);
+  if (!todayLunar) return null; // 超出農曆資料表範圍（1900~2100）
+  const tryYear = (ly) => lunarToSolar(ly, cd.lunarM, cd.lunarD, cd.lunarLeap) || lunarToSolar(ly, cd.lunarM, cd.lunarD, false);
+  let solar = tryYear(todayLunar.year);
+  if (!solar) return null;
+  let targetMs = taipeiPartsToMs(solar.y, solar.m, solar.d, 0, 0);
+  if (targetMs < todayMs) {
+    solar = tryYear(todayLunar.year + 1);
+    if (!solar) return null;
+    targetMs = taipeiPartsToMs(solar.y, solar.m, solar.d, 0, 0);
+  }
+  return targetMs;
+}
+
 function cdDaysInfo(cd, todayP) {
   const todayMs = taipeiPartsToMs(todayP.y, todayP.m, todayP.d, 0, 0);
-  let targetMs = safeYmdMs(cd.y, cd.m, cd.d);
-  if (cd.repeatYearly && targetMs < todayMs) {
-    let ny = todayP.y;
-    let candMs = safeYmdMs(ny, cd.m, cd.d);
-    if (candMs < todayMs) { ny += 1; candMs = safeYmdMs(ny, cd.m, cd.d); }
-    targetMs = candMs;
+  let targetMs;
+  if (cd.repeatWeekly) {
+    targetMs = nextWeekdayMs(todayMs, todayP.dow, dowOfYmd(cd.y, cd.m, cd.d));
+  } else if (cd.calendarType === 'lunar') {
+    targetMs = effectiveLunarTargetMs(cd, todayP, todayMs);
+    if (targetMs == null) targetMs = todayMs; // 超出農曆資料表範圍時的保底，避免算出NaN
+  } else {
+    targetMs = safeYmdMs(cd.y, cd.m, cd.d);
+    if (cd.repeatYearly && targetMs < todayMs) {
+      let ny = todayP.y;
+      let candMs = safeYmdMs(ny, cd.m, cd.d);
+      if (candMs < todayMs) { ny += 1; candMs = safeYmdMs(ny, cd.m, cd.d); }
+      targetMs = candMs;
+    }
   }
   const diffDays = Math.round((targetMs - todayMs) / 86400000);
   return diffDays >= 0 ? { days: diffDays, direction: '後' } : { days: -diffDays, direction: '前' };
@@ -1049,7 +1311,20 @@ function cdDaysInfo(cd, todayP) {
 
 function fmtCountdownLine(id, cd, todayP) {
   const { days, direction } = cdDaysInfo(cd, todayP);
-  let line = `#${id} ${cd.title}${cd.repeatYearly ? '（每年重複）' : ''}\n   ${fmtDate(cd.y, cd.m, cd.d)} · ${days} 天${direction}`;
+  let dateLabel, repeatLabel;
+  if (cd.repeatWeekly) {
+    repeatLabel = '（每週重複）';
+    dateLabel = '每週' + WEEKDAY_CHAR[dowOfYmd(cd.y, cd.m, cd.d)];
+  } else if (cd.calendarType === 'lunar') {
+    repeatLabel = '（農曆每年重複）';
+    // 這次新增：有存參考年份（例如出生年）就顯示在前面；沒有的話維持原本不帶年份的寫法。
+    const yearPrefix = cd.lunarRefYear ? `${cd.lunarRefYear}年` : '';
+    dateLabel = '農曆' + yearPrefix + (cd.lunarLeap ? '閏' : '') + fmtLunarMonth(cd.lunarM) + fmtLunarDay(cd.lunarD);
+  } else {
+    repeatLabel = cd.repeatYearly ? '（每年重複）' : '';
+    dateLabel = fmtDate(cd.y, cd.m, cd.d);
+  }
+  let line = `#${id} ${cd.title}${repeatLabel}\n   ${dateLabel} · ${days} 天${direction}`;
   if (cd.linkKind) line += `\n   關聯：${cd.linkKind} #${cd.linkId}`;
   return line;
 }
@@ -1061,6 +1336,15 @@ function fmtCountdownLine(id, cd, todayP) {
  *  既有「查詢倒數日」排序/顯示邏輯的風險。 */
 function effectiveCountdownTargetMs(cd, todayP) {
   const todayMs = taipeiPartsToMs(todayP.y, todayP.m, todayP.d, 0, 0);
+  // 這次新增：每週／農曆重複，各自目標日期的算法（見 cdDaysInfo 旁的 nextWeekdayMs／
+  // effectiveLunarTargetMs 註解）。原本的國曆（含國曆每年重複）邏輯完全不變。
+  if (cd.repeatWeekly) {
+    return nextWeekdayMs(todayMs, todayP.dow, dowOfYmd(cd.y, cd.m, cd.d));
+  }
+  if (cd.calendarType === 'lunar') {
+    const ms = effectiveLunarTargetMs(cd, todayP, todayMs);
+    return ms == null ? todayMs : ms;
+  }
   let targetMs = safeYmdMs(cd.y, cd.m, cd.d);
   if (cd.repeatYearly && targetMs < todayMs) {
     let ny = todayP.y;
@@ -1109,7 +1393,15 @@ async function handleCountdownCommand(text, ctx) {
   }
 
   if ((m = text.match(RE_CD_SET_REPEAT))) {
-    return updateCountdownField(ctx, +m[1], (cd) => { cd.repeatYearly = true; }, '已設定每年重複');
+    return updateCountdownField(ctx, +m[1], (cd) => { cd.repeatYearly = true; cd.repeatWeekly = false; }, '已設定每年重複');
+  }
+  // 這次新增：設為每週重複——沿用該筆倒數日目前存的日期換算出星期幾，不需要另外輸入。
+  if ((m = text.match(RE_CD_SET_REPEAT_WEEKLY))) {
+    return updateCountdownField(ctx, +m[1], (cd) => { cd.repeatWeekly = true; cd.repeatYearly = false; }, '已設定每週重複');
+  }
+  // 這次新增：取消重複（不管原本是每年或每週重複），補齊原本「只能設定、不能取消」的缺口。
+  if ((m = text.match(RE_CD_CANCEL_REPEAT))) {
+    return updateCountdownField(ctx, +m[1], (cd) => { cd.repeatYearly = false; cd.repeatWeekly = false; }, '已取消重複');
   }
   if ((m = text.match(RE_CD_SET_TITLE))) {
     return updateCountdownField(ctx, +m[1], (cd) => { cd.title = m[2].trim(); }, '已修改標題');
@@ -1151,10 +1443,59 @@ async function handleCountdownCommand(text, ctx) {
   if (RE_CD_DIGEST_YEAR.test(text)) {
     return countdownDigest(ctx, thisYearRangeMs(), '倒數日年報');
   }
-  if ((m = text.match(RE_CD_CREATE))) {
-    const [, , y, mo, d, title] = m;
+  // 這次新增：農曆倒數日（生日用途為主）。先用「今年的農曆年」把農曆月/日換算成
+  // 一個國曆日期存進 cd.y/m/d（單純當作初始錨點／給舊版顯示邏輯一個可用的值），
+  // 真正每次顯示/查詢用的「今年或明年最近一次」一律由 effectiveCountdownTargetMs／
+  // cdDaysInfo 現場算，不依賴這裡存的 y/m/d 本身。
+  if ((m = text.match(RE_CD_CREATE_LUNAR))) {
+    const [, , refYearStr, leapFlag, lm, ld, title] = m;
+    const lunarM = +lm, lunarD = +ld, lunarLeap = !!leapFlag;
+    // 這次新增：選填的參考年份（例如出生年）。純粹記錄用，不影響下面錨點日期／
+    // 每年重複的算法——不管有沒有填年份，都是一樣用「今年的農曆年」當初始錨點。
+    const lunarRefYear = refYearStr ? +refYearStr : null;
+    const todayP = nowTaipeiParts();
+    const todayLunar = solarToLunar(todayP.y, todayP.m, todayP.d);
+    const anchorSolar = todayLunar
+      && (lunarToSolar(todayLunar.year, lunarM, lunarD, lunarLeap) || lunarToSolar(todayLunar.year, lunarM, lunarD, false));
+    if (!anchorSolar) {
+      return textReply(`農曆${lunarLeap ? '閏' : ''}${fmtLunarMonth(lunarM)}${fmtLunarDay(lunarD)}不是有效的農曆日期，請確認月份／日期是否正確。`);
+    }
     const id = await nextId(kv, scope, 'cd');
-    const cd = newCountdownSkeleton(title.trim(), +y, +mo, +d);
+    const cd = newCountdownSkeleton(title.trim(), anchorSolar.y, anchorSolar.m, anchorSolar.d);
+    cd.calendarType = 'lunar';
+    cd.lunarM = lunarM;
+    cd.lunarD = lunarD;
+    cd.lunarLeap = lunarLeap;
+    cd.lunarRefYear = lunarRefYear;
+    cd.repeatYearly = true; // 農曆倒數日在這個實作裡一律視為每年重複（生日的概念）
+    await putRecord(kv, 'cd', scope, id, cd);
+    return textReply(`已新增倒數日 #${id}\n${fmtCountdownLine(id, cd, todayP)}`);
+  }
+  // 這次新增：每週重複倒數日（例如「每週六倒垃圾」）。初始錨點日期＝從今天起最近一次
+  // 落在那個星期幾的日期，之後每次顯示都用 effectiveCountdownTargetMs 現場重算，
+  // 不會因為時間經過而需要回頭更新這筆存的日期。
+  if ((m = text.match(RE_CD_CREATE_WEEKLY))) {
+    const [, , dowChar, title] = m;
+    const targetDow = dowChar === '日' || dowChar === '天' ? 0 : '一二三四五六'.indexOf(dowChar) + 1;
+    const todayP = nowTaipeiParts();
+    const todayMs = taipeiPartsToMs(todayP.y, todayP.m, todayP.d, 0, 0);
+    const anchorMs = nextWeekdayMs(todayMs, todayP.dow, targetDow);
+    const anchorP = msToTaipeiParts(anchorMs);
+    const id = await nextId(kv, scope, 'cd');
+    const cd = newCountdownSkeleton(title.trim(), anchorP.y, anchorP.m, anchorP.d);
+    cd.repeatWeekly = true;
+    await putRecord(kv, 'cd', scope, id, cd);
+    return textReply(`已新增倒數日 #${id}\n${fmtCountdownLine(id, cd, todayP)}`);
+  }
+  if ((m = text.match(RE_CD_CREATE))) {
+    const [, , y, mo, d, rawTitle] = m;
+    let title = rawTitle.trim();
+    let repeatYearly = false;
+    const rm = title.match(CD_REPEAT_YEARLY_SUFFIX_RE);
+    if (rm) { repeatYearly = true; title = title.slice(0, rm.index).trim(); }
+    const id = await nextId(kv, scope, 'cd');
+    const cd = newCountdownSkeleton(title, +y, +mo, +d);
+    cd.repeatYearly = repeatYearly;
     await putRecord(kv, 'cd', scope, id, cd);
     const todayP = nowTaipeiParts();
     return textReply(`已新增倒數日 #${id}\n${fmtCountdownLine(id, cd, todayP)}`);
@@ -1383,6 +1724,20 @@ async function handlePostback(dataStr, ctx) {
     // （打字 or 點卡片）共用同一套風險控管，不是另外寫一套較寬鬆的。
     return requestDeleteConfirm(ctx, 'todo', data.id);
   }
+  // 這次新增：記事卡片（noteBubble）上的「置頂／取消置頂」「刪除」按鈕，
+  // 跟上面待辦卡片同一套道理——置頂直接呼叫跟文字指令「置頂記事 #id」
+  // 完全相同的 toggle 邏輯；刪除一樣先走二次確認，不走較寬鬆的另一套。
+  if (data.a === 'note_pin') {
+    const note = await getRecord(kv, 'note', scope, data.id);
+    if (!note) return textReply(`找不到記事 #${data.id}（可能已被刪除或編號錯誤）`);
+    note.pinned = !note.pinned;
+    note.updatedAt = nowIsoTaipei();
+    await putRecord(kv, 'note', scope, data.id, note);
+    return textReply(`${note.pinned ? '已置頂' : '已取消置頂'}：\n${fmtNoteLine(data.id, note)}`);
+  }
+  if (data.a === 'note_delreq') {
+    return requestDeleteConfirm(ctx, 'note', data.id);
+  }
 
   if (!data.t) return null;
 
@@ -1486,9 +1841,14 @@ function msgTextAction(label, text) {
   return { type: 'message', label, text };
 }
 
-/** 單筆待辦 → 一張 Flex 卡片（bubble）：標題列、期限／優先／負責人（有才顯示）、完成／刪除按鈕 */
+/** 單筆待辦 → 一張 Flex 卡片（bubble）：標題列、期限／優先／負責人（有才顯示）、完成／刪除按鈕
+ *  這次改動：勾選狀態改用 isDoneToday(t)，不是直接看 t.status——每日重複待辦的
+ *  勾選要「每天重來」，原因見 isDoneToday() 的註解。 */
 function todoBubble(ctx, id, t) {
-  const done = t.status === '已完成';
+  const done = isDoneToday(t);
+  const statusSuffix = t.repeat === 'daily'
+    ? '・每日'                                    // 每日重複：不顯示可能是好幾天前的舊 status 字樣，一律標「每日」
+    : (t.status && !done ? '・' + t.status : done ? '・已完成' : '');
   const body = [
     {
       type: 'box', layout: 'horizontal', spacing: 'sm', alignItems: 'center',
@@ -1497,7 +1857,7 @@ function todoBubble(ctx, id, t) {
         { type: 'text', text: t.title || '(無標題)', weight: 'bold', wrap: true, flex: 1, color: BRAND_TEXT, size: 'md' },
       ],
     },
-    { type: 'text', text: `#${id}${t.status && !done ? '・' + t.status : done ? '・已完成' : ''}`, size: 'xxs', color: BRAND_SUBTLE },
+    { type: 'text', text: `#${id}${statusSuffix}`, size: 'xxs', color: BRAND_SUBTLE },
   ];
   if (t.dueAtMs != null) {
     const overdue = !done && t.dueAtMs < Date.now();
@@ -1544,6 +1904,49 @@ function todoCarouselReply(ctx, rows, label) {
   const shown = rows.slice(0, TODO_CAROUSEL_MAX);
   const bubbles = shown.map((r) => todoBubble(ctx, r.id, r.t));
   const more = rows.length > TODO_CAROUSEL_MAX ? `，僅顯示前${TODO_CAROUSEL_MAX}筆，請用更精確的條件縮小範圍` : '';
+  return flexMessage(`${label}（共 ${rows.length} 筆）${more}`, { type: 'carousel', contents: bubbles });
+}
+
+/** 這次新增：單筆記事 → 一張 Flex 卡片（bubble），跟 todoBubble 同一套風格與配色。
+ *  記事沒有「核取方塊」這種待辦才有的勾選概念，版面比 todoBubble 單純：置頂徽章（有才顯示，
+ *  沿用 fmtNoteLine 原本就在用的 📌 emoji，不另外做新的icon圖檔，部署時不用多上傳檔案）＋
+ *  內容本文，footer 是「置頂／取消置頂」（兩種文字，但背後都是同一個 toggle 指令
+ *  「置頂記事 #id」）跟「刪除」（沿用既有的二次確認流程，見 handlePostback 的 note_delreq）。
+ *  圖示借用既有的 note_menu（置頂）／todo_delete（刪除），不新增圖檔資產。 */
+function noteBubble(ctx, id, note) {
+  const body = [];
+  if (note.pinned) body.push({ type: 'text', text: '📌 已置頂', size: 'xs', weight: 'bold', color: BRAND_TEXT });
+  body.push({ type: 'text', text: note.content || '(空白記事)', wrap: true, color: BRAND_TEXT, size: 'sm' });
+  body.push({ type: 'text', text: `#${id}`, size: 'xxs', color: BRAND_SUBTLE });
+
+  const footerButtons = [
+    iconButtonBox(ctx, {
+      slug: 'note_menu', text: note.pinned ? '取消置頂' : '置頂',
+      action: { type: 'postback', label: note.pinned ? '取消置頂' : '置頂', data: JSON.stringify({ a: 'note_pin', id }), displayText: `置頂記事 #${id}` },
+    }),
+    iconButtonBox(ctx, {
+      slug: 'todo_delete', text: '刪除',
+      action: { type: 'postback', label: '刪除', data: JSON.stringify({ a: 'note_delreq', id }), displayText: `刪除記事 #${id}` },
+    }),
+  ];
+
+  return {
+    type: 'bubble', size: 'kilo',
+    body: { type: 'box', layout: 'vertical', spacing: 'sm', paddingAll: '12px', contents: body },
+    footer: { type: 'box', layout: 'horizontal', spacing: 'sm', paddingAll: '8px', contents: footerButtons },
+  };
+}
+
+const NOTE_CAROUSEL_MAX = 10;
+
+/** 這次新增：記事查詢結果 → Flex carousel，取代原本的純文字清單（跟 todoCarouselReply
+ *  同一套做法）。rows 形狀是 [{id, note}]（listNotesWithIds 的回傳格式），跟待辦那邊
+ *  [{id, t}] 故意保持對稱但欄位名稱沿用各自既有的慣例，不統一改名，降低既有程式碼的變動面。 */
+function noteCarouselReply(ctx, rows, label) {
+  if (rows.length === 0) return textReply(`${label}：目前沒有任何紀錄`);
+  const shown = rows.slice(0, NOTE_CAROUSEL_MAX);
+  const bubbles = shown.map((r) => noteBubble(ctx, r.id, r.note));
+  const more = rows.length > NOTE_CAROUSEL_MAX ? `，僅顯示前${NOTE_CAROUSEL_MAX}筆，請用更精確的條件縮小範圍` : '';
   return flexMessage(`${label}（共 ${rows.length} 筆）${more}`, { type: 'carousel', contents: bubbles });
 }
 
@@ -1960,6 +2363,105 @@ async function handleSingleEvent(event, env, origin) {
 // ---------------------------------------------------------------
 
 // ---------------------------------------------------------------
+// 這次新增：webList——給網頁版「待做清單」「重要筆記」兩個分頁專用的結構化資料。
+// 跟下面文字指令那條路（handleSingleEvent）完全分開、互不影響：這條路回傳的不是
+// LINE訊息格式（不是text/flex），是單純的原始欄位陣列，讓網頁端自己決定怎麼畫
+// （今日必辦／有空再做分組、打勾狀態、置頂徽章…），不用反過來解析Flex卡片的
+// 內部結構。LINE webhook那邊（下面 export default 的 fetch）完全不會走到這裡，
+// 只有 SDA 轉送、而且明確帶了 webList 參數的請求才會進來。
+// ---------------------------------------------------------------
+async function buildWebCards(kind, ctx) {
+  const { kv, scope } = ctx;
+  if (kind === 'todo') {
+    const rows = await listTodosWithIds(kv, scope);
+    // 清單範圍：一般待辦「未完成才顯示」（完成後比照既有習慣從清單消失）；
+    // 每日重複待辦則不管 status，永遠顯示（它是每天都要再看到的固定項目），
+    // 當天是否已完成一律用 isDoneToday() 現算，不是看 status 本身。
+    const open = rows.filter((r) => r.t.repeat === 'daily' || r.t.status !== '已完成');
+    open.sort((a, b) => {
+      // 每日重複的排在同一組最前面（固定錨點），其餘依期限早到晚（沒期限排最後），
+      // 期限相同或都沒期限時依編號排序，確保結果穩定、每次重新整理順序都一樣。
+      const aDaily = a.t.repeat === 'daily', bDaily = b.t.repeat === 'daily';
+      if (aDaily !== bDaily) return aDaily ? -1 : 1;
+      const aDue = a.t.dueAtMs == null ? Infinity : a.t.dueAtMs;
+      const bDue = b.t.dueAtMs == null ? Infinity : b.t.dueAtMs;
+      if (aDue !== bDue) return aDue - bDue;
+      return Number(a.id) - Number(b.id);
+    });
+    // 分組（今日必辦／有空再做）交給網頁端依 priority==='高' 來分，這裡只給原始欄位，
+    // 不在後端先分組，避免未來分組規則要調整時，網頁、LINE兩邊的邏輯各存一份、容易兜不攏。
+    return open.map((r) => ({
+      id: r.id,
+      title: r.t.title || '',
+      priority: r.t.priority || '',
+      repeat: r.t.repeat || '',
+      done: isDoneToday(r.t),
+      dueAtMs: r.t.dueAtMs,
+      hasDueTime: !!r.t.hasDueTime,
+      assignee: r.t.assignee || '',
+    }));
+  }
+  if (kind === 'note') {
+    const rows = await listNotesWithIds(kv, scope);
+    rows.sort((a, b) => {
+      if (a.note.pinned !== b.note.pinned) return a.note.pinned ? -1 : 1;
+      return (b.note.updatedAt || '').localeCompare(a.note.updatedAt || '');
+    });
+    return rows.map((r) => ({
+      id: r.id,
+      pinned: !!r.note.pinned,
+      content: r.note.content || '',
+      updatedAt: r.note.updatedAt || '',
+    }));
+  }
+  // 這次新增：給網頁版「倒數日」分頁用的結構化卡片資料。跟待辦／記事一樣，不在後端
+  // 決定「哪一筆要放大當主顯示」——只給依「最接近」排序好的陣列，網頁端自己決定
+  // 要不要把第一筆額外放大顯示（這裡的排序本身就是『自動挑最近一筆』這個決定的
+  // 實際實作，網頁端不用也不應該再重新排序一次）。
+  if (kind === 'countdown') {
+    const rows = await listCountdownsWithIds(kv, scope);
+    const todayP = nowTaipeiParts();
+    const withTarget = rows.map((r) => ({ ...r, targetMs: effectiveCountdownTargetMs(r.cd, todayP) }));
+    withTarget.sort((a, b) => a.targetMs - b.targetMs);
+    return withTarget.map((r) => {
+      const { days, direction } = cdDaysInfo(r.cd, todayP);
+      const base = {
+        id: r.id,
+        title: r.cd.title || '',
+        calendarType: r.cd.calendarType === 'lunar' ? 'lunar' : 'solar',
+        repeatYearly: !!r.cd.repeatYearly,
+        repeatWeekly: !!r.cd.repeatWeekly,
+        days, direction, targetMs: r.targetMs,
+        linkKind: r.cd.linkKind || '', linkId: r.cd.linkId || null,
+      };
+      if (r.cd.repeatWeekly) {
+        base.weekday = dowOfYmd(r.cd.y, r.cd.m, r.cd.d);
+      } else if (r.cd.calendarType === 'lunar') {
+        base.lunarM = r.cd.lunarM;
+        base.lunarD = r.cd.lunarD;
+        base.lunarLeap = !!r.cd.lunarLeap;
+        // 這次新增：選填的參考年份（例如出生年），純粹顯示用，原樣透傳，沒有就是 null。
+        base.lunarRefYear = r.cd.lunarRefYear || null;
+        // 這次新增：上面排序/天數都已經算出「下一次落在哪個農曆年」，這裡用同一顆
+        // targetMs 反查對應的農曆年份，給網頁端顯示「丁未(2027)」這種干支+西元年格式用，
+        // 不需要網頁端自己重新實作一次農曆換算。
+        const targetLunar = solarToLunar(
+          msToTaipeiParts(r.targetMs).y, msToTaipeiParts(r.targetMs).m, msToTaipeiParts(r.targetMs).d
+        );
+        if (targetLunar) {
+          base.lunarYearNum = targetLunar.year;
+          base.lunarYearGanzhi = fmtGanzhiYear(targetLunar.year);
+        }
+      } else {
+        base.y = r.cd.y; base.m = r.cd.m; base.d = r.cd.d;
+      }
+      return base;
+    });
+  }
+  return [];
+}
+
+// ---------------------------------------------------------------
 // 內部派送端點（V2 新增）：給「日常小秘書」(SDA) 的 _worker.js 用同一個
 // LINE 官方帳號轉送過來——使用者改成只加一個LINE好友，不用另外加 calnote
 // 這個機器人。SDA 那邊轉送來的請求不帶 LINE 簽章（因為不是 LINE 直接送
@@ -1977,8 +2479,20 @@ async function handleInternalDispatch(request, env) {
   try { body = JSON.parse(await request.text()); } catch { return new Response('bad request', { status: 400 }); }
   const text = body && body.text;
   const source = body && body.source;
-  if (!text || !source || !source.type) {
+  // 這次新增：webList 白名單加上 'countdown'（給網頁版「倒數日」分頁用）。
+  const WEB_LIST_KINDS = { todo: 'todo_cards', note: 'note_cards', countdown: 'countdown_cards' };
+  const webList = body && Object.prototype.hasOwnProperty.call(WEB_LIST_KINDS, body.webList) ? body.webList : '';
+  if (!source || !source.type || (!text && !webList)) {
     return new Response(JSON.stringify({ handled: false }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }
+  if (webList) {
+    try {
+      const items = await buildWebCards(webList, { kv: env.CALNOTE_KV, scope: scopeFromSource(source) });
+      return new Response(JSON.stringify({ handled: true, kind: WEB_LIST_KINDS[webList], items }), { status: 200, headers: { 'content-type': 'application/json' } });
+    } catch (err) {
+      console.error('webList 處理失敗', err);
+      return new Response(JSON.stringify({ handled: false, error: 'internal error' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
   }
   const event = { type: 'message', message: { type: 'text', text, mention: body.mention }, source };
   // origin 用「這支 Worker 自己被打進來的網址」算出來（SDA 轉送時，打的也是
@@ -2066,4 +2580,10 @@ export const __TEST__ = {
   queryNotesByRange, queryCountdownsByTargetRange, effectiveCountdownTargetMs,
   // 這次再新增：年報（4模組共用的「今年」時間範圍工具，沿用既有的 digest 函式）
   thisYearRangeMs,
+  // 這次新增：網頁版「待做清單」「重要筆記」兩個分頁要用的「每日重複」＋結構化卡片資料
+  isDoneToday, buildWebCards, noteBubble, noteCarouselReply,
+  // 這次新增：農曆⇄國曆換算＋倒數日的農曆／每週重複支援
+  // （handleCountdownCommand／cdDaysInfo／listCountdownsWithIds 上面已經匯出過，不重複列）
+  lunarToSolar, solarToLunar, lunarLeapMonthOf, lunarYearDays,
+  fmtGanzhiYear, fmtLunarMonth, fmtLunarDay, dowOfYmd, nextWeekdayMs, newCountdownSkeleton,
 };
