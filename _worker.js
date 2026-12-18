@@ -1203,10 +1203,33 @@ const CD_REPEAT_YEARLY_SUFFIX_RE = /[，,]\s*每年重複\s*$/;
 const RE_CD_CREATE_LUNAR = /^(倒數日|紀念日)\s*農曆\s*(?:(\d{4})年)?(閏)?(\d{1,2})月(\d{1,2})日?\s+(.+)$/s;
 // 每週重複：例如「倒數日 每週六 倒垃圾」。星期幾用中文（一～六、日或天皆可代表週日）。
 const RE_CD_CREATE_WEEKLY = /^(倒數日|紀念日)\s*每週([一二三四五六日天])\s+(.+)$/s;
+// 這次新增：每日重複——不需要日期，純粹是「每天的提醒」（例如「倒數日每日 喝水」）。
+const RE_CD_CREATE_DAILY = /^(倒數日|紀念日)\s*每日\s+(.+)$/s;
+// 這次新增：每月重複——例如「倒數日每月15日 繳房租」，「日」字可選，數字就是每個月的哪一天。
+const RE_CD_CREATE_MONTHLY = /^(倒數日|紀念日)\s*每月\s*(\d{1,2})日?\s+(.+)$/s;
+// 這次新增：每季重複——沿用一般國曆建立指令（RE_CD_CREATE）的日期，用這個後綴標記，
+// 跟 CD_REPEAT_YEARLY_SUFFIX_RE 是同一種寫法。季別（第幾季）預設不用使用者輸入，
+// 從日期的月份自動算出來（Math.ceil(m/3)）——理由見 newCountdownSkeleton 裡 quarterLabel 的註解。
+const CD_REPEAT_QUARTERLY_SUFFIX_RE = /[，,]\s*每季重複\s*$/;
+// 這次新增：每季重複（指定季別）——給網頁版新增表單的「第X季」下拉選單用：使用者可能手動
+// 把下拉選單改成跟日期所在月份不同的季別（例如記錄習慣上歸在「第2季」的東西，但實際
+// 日期落在4月初、算出來剛好也是第2季——這種情況用自動推算就夠；但也可能真的想手動
+// 覆蓋），這裡保留一個「明確指定第幾季」的後綴版本，不是每次都強制用日期自動推算。
+const CD_REPEAT_QUARTERLY_EXPLICIT_SUFFIX_RE = /[，,]\s*第([1-4])季重複\s*$/;
 const RE_CD_QUERY = /^(查詢倒數日|我的倒數日清單)$/;
 const RE_CD_MENU = /^倒數日選單$/;
 const RE_CD_QUERY_MENU = /^倒數日查詢選單$/; // 這次新增：比照待辦的查詢子選單套路
 const RE_CD_SET_REPEAT = /^倒數日\s*#(\d+)\s*設為每年重複$/;
+// 這次新增：設為每季重複——沿用該筆倒數日目前存的日期（cd.m）自動算出第幾季，
+// 日期運算完全比照「設為每年重複」（quarterLabel 只是多加的分類標籤，見上面的註解）。
+const RE_CD_SET_REPEAT_QUARTERLY = /^倒數日\s*#(\d+)\s*設為每季重複$/;
+// 這次新增：設為每季重複（指定季別）——跟 CD_REPEAT_QUARTERLY_EXPLICIT_SUFFIX_RE 同一種「明確指定」寫法。
+const RE_CD_SET_REPEAT_QUARTERLY_EXPLICIT = /^倒數日\s*#(\d+)\s*設為第([1-4])季重複$/;
+// 這次新增：設為每日重複——不需要任何參數，目標日期固定是「今天」。
+const RE_CD_SET_REPEAT_DAILY = /^倒數日\s*#(\d+)\s*設為每日重複$/;
+// 這次新增：設為每月重複——直接沿用該筆倒數日目前存的日期算出「每月的第幾天」當作依據，
+// 跟「設為每週重複」沿用星期幾是同一種做法，不需要另外輸入。
+const RE_CD_SET_REPEAT_MONTHLY = /^倒數日\s*#(\d+)\s*設為每月重複$/;
 // 這次新增：設為每週重複——直接沿用該筆倒數日目前存的日期算出「星期幾」當作每週重複的依據，
 // 不需要另外存一個「星期幾」欄位。同時新增一個通用的「取消重複」指令（原本只能設定、
 // 不能取消，這裡順手補齊，兩種重複模式共用同一個取消指令，不用分別取消每年/每週重複）。
@@ -1247,6 +1270,21 @@ function newCountdownSkeleton(title, y, m, d) {
     // 但不特別互斥檢查——正常建立流程不會同時設定兩者，就算真的同時是 true，
     // effectiveCountdownTargetMs／cdDaysInfo 也會讓 repeatWeekly 優先生效。
     repeatWeekly: false,
+    // 這次新增：每日重複（其實是「每天的提醒」，不是真的在倒數——每次算出來的目標
+    // 日期永遠是今天，見 cdDaysInfo／effectiveCountdownTargetMs 的 repeatDaily 分支）。
+    repeatDaily: false,
+    // 這次新增：每月重複（例如「每月15日繳房租」）——沿用 cd.d 當作每個月的哪一天，
+    // 月底溢出（例如31號遇到只有30天的月份）比照 repeatYearly 既有的 safeYmdMs 做法退到當月最後一天。
+    repeatMonthly: false,
+    // 這次新增：quarterLabel 是「每季重複」用的——1~4代表第幾季，純粹是顯示用的分類標籤，
+    // 不參與「下一次是哪一天」的計算：「每季重複」在這個實作裡的日期運算完全比照
+    // repeatYearly（一年只重複一次，日期用 cd.m／cd.d 決定），quarterLabel 只是額外多記
+    // 「這是第幾季的提醒」這個分類資訊，用來在卡片上多顯示一個「第X季」的標籤。
+    // 之所以不做成「一年重複4次」：季別（第幾季）只有在「一年發生1次」時才有意義可選——
+    // 如果真的改成一年4次，4個季度本來就都會各發生一次，就沒有「選哪一季」這回事了。
+    // 建立／設定每季重複時，quarterLabel 一律從日期的月份自動推算（Math.ceil(m/3)），
+    // 設定其他重複模式時會一併清掉（見 handleCountdownCommand 各個 set/create 分支）。
+    quarterLabel: null,
   };
 }
 
@@ -1257,6 +1295,19 @@ function daysInMonth(y, m) {
 /** 年份／月份往後退一天找安全日期（處理 2/29 遇到平年的情況：退回2/28） */
 function safeYmdMs(y, m, d) {
   return taipeiPartsToMs(y, m, Math.min(d, daysInMonth(y, m)), 0, 0);
+}
+
+// 這次新增：算出「下一個落在每月第 day 天的日期」（今天本身符合就算今天，不會跳到下個月）。
+// 跟 repeatYearly 既有的月底溢出處理共用同一個 safeYmdMs（例如 day=31，二月份這天
+// 會自動退到2/28或2/29），所以這裡不用另外處理溢出。
+function nextMonthlyMs(todayMs, todayP, day) {
+  let candMs = safeYmdMs(todayP.y, todayP.m, day);
+  if (candMs < todayMs) {
+    let ny = todayP.y, nm = todayP.m + 1;
+    if (nm > 12) { nm = 1; ny += 1; }
+    candMs = safeYmdMs(ny, nm, day);
+  }
+  return candMs;
 }
 
 // 這次新增：算出某個台灣日期「下一個落在某個星期幾的日期」（今天本身符合就算今天，
@@ -1288,11 +1339,20 @@ function effectiveLunarTargetMs(cd, todayP, todayMs) {
   return targetMs;
 }
 
+// 這次新增：第幾季的中文數字（給 fmtCountdownLine／quarterLabel 顯示用）。
+const QUARTER_CN = ['一', '二', '三', '四'];
+
 function cdDaysInfo(cd, todayP) {
   const todayMs = taipeiPartsToMs(todayP.y, todayP.m, todayP.d, 0, 0);
   let targetMs;
-  if (cd.repeatWeekly) {
+  // 這次新增：每日／每月重複的優先順序排在每週之前／之後都可以（彼此互斥，正常不會同時為true），
+  // 這裡統一排在最前面，跟下面 effectiveCountdownTargetMs 的順序保持一致。
+  if (cd.repeatDaily) {
+    targetMs = todayMs; // 每日重複＝其實是每天的提醒，不是真的在倒數，目標永遠是今天
+  } else if (cd.repeatWeekly) {
     targetMs = nextWeekdayMs(todayMs, todayP.dow, dowOfYmd(cd.y, cd.m, cd.d));
+  } else if (cd.repeatMonthly) {
+    targetMs = nextMonthlyMs(todayMs, todayP, cd.d);
   } else if (cd.calendarType === 'lunar') {
     targetMs = effectiveLunarTargetMs(cd, todayP, todayMs);
     if (targetMs == null) targetMs = todayMs; // 超出農曆資料表範圍時的保底，避免算出NaN
@@ -1312,16 +1372,25 @@ function cdDaysInfo(cd, todayP) {
 function fmtCountdownLine(id, cd, todayP) {
   const { days, direction } = cdDaysInfo(cd, todayP);
   let dateLabel, repeatLabel;
-  if (cd.repeatWeekly) {
+  if (cd.repeatDaily) {
+    repeatLabel = '（每日重複）';
+    dateLabel = '每天';
+  } else if (cd.repeatWeekly) {
     repeatLabel = '（每週重複）';
     dateLabel = '每週' + WEEKDAY_CHAR[dowOfYmd(cd.y, cd.m, cd.d)];
+  } else if (cd.repeatMonthly) {
+    repeatLabel = '（每月重複）';
+    dateLabel = '每月' + cd.d + '日';
   } else if (cd.calendarType === 'lunar') {
     repeatLabel = '（農曆每年重複）';
     // 這次新增：有存參考年份（例如出生年）就顯示在前面；沒有的話維持原本不帶年份的寫法。
     const yearPrefix = cd.lunarRefYear ? `${cd.lunarRefYear}年` : '';
     dateLabel = '農曆' + yearPrefix + (cd.lunarLeap ? '閏' : '') + fmtLunarMonth(cd.lunarM) + fmtLunarDay(cd.lunarD);
   } else {
-    repeatLabel = cd.repeatYearly ? '（每年重複）' : '';
+    // 這次新增：quarterLabel 有值時（「每季重複」），在「每年重複」前面多標「第X季」，
+    // 純粹多一個分類標籤，日期運算完全不變（還是用 cd.m／cd.d，跟一般每年重複一樣）。
+    const quarterPrefix = cd.quarterLabel ? `第${QUARTER_CN[cd.quarterLabel - 1]}季・` : '';
+    repeatLabel = cd.repeatYearly ? `（${quarterPrefix}每年重複）` : '';
     dateLabel = fmtDate(cd.y, cd.m, cd.d);
   }
   let line = `#${id} ${cd.title}${repeatLabel}\n   ${dateLabel} · ${days} 天${direction}`;
@@ -1336,10 +1405,17 @@ function fmtCountdownLine(id, cd, todayP) {
  *  既有「查詢倒數日」排序/顯示邏輯的風險。 */
 function effectiveCountdownTargetMs(cd, todayP) {
   const todayMs = taipeiPartsToMs(todayP.y, todayP.m, todayP.d, 0, 0);
-  // 這次新增：每週／農曆重複，各自目標日期的算法（見 cdDaysInfo 旁的 nextWeekdayMs／
-  // effectiveLunarTargetMs 註解）。原本的國曆（含國曆每年重複）邏輯完全不變。
+  // 這次新增：每日／每週／每月／農曆重複，各自目標日期的算法（見 cdDaysInfo 旁的
+  // nextMonthlyMs／nextWeekdayMs／effectiveLunarTargetMs 註解）。原本的國曆
+  // （含國曆每年重複／每季重複，兩者日期算法相同）邏輯完全不變。
+  if (cd.repeatDaily) {
+    return todayMs;
+  }
   if (cd.repeatWeekly) {
     return nextWeekdayMs(todayMs, todayP.dow, dowOfYmd(cd.y, cd.m, cd.d));
+  }
+  if (cd.repeatMonthly) {
+    return nextMonthlyMs(todayMs, todayP, cd.d);
   }
   if (cd.calendarType === 'lunar') {
     const ms = effectiveLunarTargetMs(cd, todayP, todayMs);
@@ -1392,16 +1468,48 @@ async function handleCountdownCommand(text, ctx) {
     return flexMessage('倒數日查詢選單', countdownQueryMenuBubble(ctx));
   }
 
+  // 這次新增：五種重複模式彼此互斥，每個「設為OO重複」都先把其他四種全部清掉再設定，
+  // 不依賴 cdDaysInfo／effectiveCountdownTargetMs 的優先順序兜底——兩層都做對，比較保險。
+  // quarterLabel 是「每季重複」專用的分類標籤，設成其他重複模式時一併清掉。
+  const CLEAR_ALL_REPEATS = (cd) => {
+    cd.repeatYearly = false; cd.repeatWeekly = false; cd.repeatDaily = false; cd.repeatMonthly = false;
+    cd.quarterLabel = null;
+  };
   if ((m = text.match(RE_CD_SET_REPEAT))) {
-    return updateCountdownField(ctx, +m[1], (cd) => { cd.repeatYearly = true; cd.repeatWeekly = false; }, '已設定每年重複');
+    return updateCountdownField(ctx, +m[1], (cd) => { CLEAR_ALL_REPEATS(cd); cd.repeatYearly = true; }, '已設定每年重複');
+  }
+  // 這次新增：設為每季重複（明確指定第幾季）——跟下面自動推算版本的差別只在 quarterLabel
+  // 的來源：這裡直接用使用者指定的數字，不用日期反推。要放在自動推算版本「前面」判斷，
+  // 單純是因為兩個 regex 字面文字本來就不同（設為每季重複 vs 設為第X季重複），不會互相誤判，
+  // 放前後都一樣，這裡維持「明確指定」優先的順序方便閱讀。
+  if ((m = text.match(RE_CD_SET_REPEAT_QUARTERLY_EXPLICIT))) {
+    const q = +m[2];
+    return updateCountdownField(ctx, +m[1], (cd) => {
+      CLEAR_ALL_REPEATS(cd); cd.repeatYearly = true; cd.quarterLabel = q;
+    }, '已設定每季重複');
+  }
+  // 這次新增：設為每季重複（自動推算）——沿用該筆倒數日目前存的日期（cd.m）自動算出第幾季；
+  // 日期運算沿用每年重複（quarterLabel 只是多記的分類標籤，不影響「下一次是哪一天」）。
+  if ((m = text.match(RE_CD_SET_REPEAT_QUARTERLY))) {
+    return updateCountdownField(ctx, +m[1], (cd) => {
+      CLEAR_ALL_REPEATS(cd); cd.repeatYearly = true; cd.quarterLabel = Math.ceil(cd.m / 3);
+    }, '已設定每季重複');
+  }
+  // 這次新增：設為每日重複——不需要任何參數，目標日期固定是「今天」（其實是每天的提醒）。
+  if ((m = text.match(RE_CD_SET_REPEAT_DAILY))) {
+    return updateCountdownField(ctx, +m[1], (cd) => { CLEAR_ALL_REPEATS(cd); cd.repeatDaily = true; }, '已設定每日重複');
+  }
+  // 這次新增：設為每月重複——沿用該筆倒數日目前存的日期（cd.d）當作每個月的第幾天。
+  if ((m = text.match(RE_CD_SET_REPEAT_MONTHLY))) {
+    return updateCountdownField(ctx, +m[1], (cd) => { CLEAR_ALL_REPEATS(cd); cd.repeatMonthly = true; }, '已設定每月重複');
   }
   // 這次新增：設為每週重複——沿用該筆倒數日目前存的日期換算出星期幾，不需要另外輸入。
   if ((m = text.match(RE_CD_SET_REPEAT_WEEKLY))) {
-    return updateCountdownField(ctx, +m[1], (cd) => { cd.repeatWeekly = true; cd.repeatYearly = false; }, '已設定每週重複');
+    return updateCountdownField(ctx, +m[1], (cd) => { CLEAR_ALL_REPEATS(cd); cd.repeatWeekly = true; }, '已設定每週重複');
   }
-  // 這次新增：取消重複（不管原本是每年或每週重複），補齊原本「只能設定、不能取消」的缺口。
+  // 這次新增：取消重複（不管原本是哪一種重複模式），補齊原本「只能設定、不能取消」的缺口。
   if ((m = text.match(RE_CD_CANCEL_REPEAT))) {
-    return updateCountdownField(ctx, +m[1], (cd) => { cd.repeatYearly = false; cd.repeatWeekly = false; }, '已取消重複');
+    return updateCountdownField(ctx, +m[1], (cd) => { CLEAR_ALL_REPEATS(cd); }, '已取消重複');
   }
   if ((m = text.match(RE_CD_SET_TITLE))) {
     return updateCountdownField(ctx, +m[1], (cd) => { cd.title = m[2].trim(); }, '已修改標題');
@@ -1487,15 +1595,57 @@ async function handleCountdownCommand(text, ctx) {
     await putRecord(kv, 'cd', scope, id, cd);
     return textReply(`已新增倒數日 #${id}\n${fmtCountdownLine(id, cd, todayP)}`);
   }
+  // 這次新增：每日重複倒數日（其實是每天的提醒，不需要日期——目標永遠是今天）。
+  if ((m = text.match(RE_CD_CREATE_DAILY))) {
+    const [, , title] = m;
+    const todayP = nowTaipeiParts();
+    const id = await nextId(kv, scope, 'cd');
+    const cd = newCountdownSkeleton(title.trim(), todayP.y, todayP.m, todayP.d);
+    cd.repeatDaily = true;
+    await putRecord(kv, 'cd', scope, id, cd);
+    return textReply(`已新增倒數日 #${id}\n${fmtCountdownLine(id, cd, todayP)}`);
+  }
+  // 這次新增：每月重複倒數日（例如「每月15日繳房租」）。初始錨點日期＝從今天起最近一次
+  // 落在每月第 day 天的日期（月底溢出比照 safeYmdMs），之後每次顯示都用
+  // effectiveCountdownTargetMs 現場重算。
+  if ((m = text.match(RE_CD_CREATE_MONTHLY))) {
+    const [, , dayStr, title] = m;
+    const day = +dayStr;
+    if (day < 1 || day > 31) {
+      return textReply(`每月重複的日期要在 1～31 之間，「${dayStr}」不是有效的日期。`);
+    }
+    const todayP = nowTaipeiParts();
+    const todayMs = taipeiPartsToMs(todayP.y, todayP.m, todayP.d, 0, 0);
+    const anchorMs = nextMonthlyMs(todayMs, todayP, day);
+    const anchorP = msToTaipeiParts(anchorMs);
+    const id = await nextId(kv, scope, 'cd');
+    const cd = newCountdownSkeleton(title.trim(), anchorP.y, anchorP.m, day);
+    cd.repeatMonthly = true;
+    await putRecord(kv, 'cd', scope, id, cd);
+    return textReply(`已新增倒數日 #${id}\n${fmtCountdownLine(id, cd, todayP)}`);
+  }
   if ((m = text.match(RE_CD_CREATE))) {
     const [, , y, mo, d, rawTitle] = m;
     let title = rawTitle.trim();
     let repeatYearly = false;
-    const rm = title.match(CD_REPEAT_YEARLY_SUFFIX_RE);
-    if (rm) { repeatYearly = true; title = title.slice(0, rm.index).trim(); }
+    let quarterLabel = null;
+    // 這次新增：「，第X季重複」「，每季重複」「，每年重複」三種互斥的後綴（標題尾巴只會符合
+    // 其中一種），日期運算都一樣是每年重複那一套——差別只在 quarterLabel 怎麼決定：
+    // 明確指定 > 從日期月份自動推算 > 沒有（一般每年重複）。
+    const qem = title.match(CD_REPEAT_QUARTERLY_EXPLICIT_SUFFIX_RE);
+    const qm = qem ? null : title.match(CD_REPEAT_QUARTERLY_SUFFIX_RE);
+    if (qem) {
+      repeatYearly = true; quarterLabel = +qem[1]; title = title.slice(0, qem.index).trim();
+    } else if (qm) {
+      repeatYearly = true; quarterLabel = Math.ceil((+mo) / 3); title = title.slice(0, qm.index).trim();
+    } else {
+      const rm = title.match(CD_REPEAT_YEARLY_SUFFIX_RE);
+      if (rm) { repeatYearly = true; title = title.slice(0, rm.index).trim(); }
+    }
     const id = await nextId(kv, scope, 'cd');
     const cd = newCountdownSkeleton(title, +y, +mo, +d);
     cd.repeatYearly = repeatYearly;
+    cd.quarterLabel = quarterLabel;
     await putRecord(kv, 'cd', scope, id, cd);
     const todayP = nowTaipeiParts();
     return textReply(`已新增倒數日 #${id}\n${fmtCountdownLine(id, cd, todayP)}`);
@@ -2431,10 +2581,20 @@ async function buildWebCards(kind, ctx) {
         calendarType: r.cd.calendarType === 'lunar' ? 'lunar' : 'solar',
         repeatYearly: !!r.cd.repeatYearly,
         repeatWeekly: !!r.cd.repeatWeekly,
+        // 這次新增：每日／每月重複，跟每週重複是同一類布林欄位。
+        repeatDaily: !!r.cd.repeatDaily,
+        repeatMonthly: !!r.cd.repeatMonthly,
+        // 這次新增：quarterLabel（1~4或null）純粹是「每季重複」的分類標籤，原樣透傳給網頁端
+        // 顯示用，不影響上面已經算好的 days／direction／targetMs（這幾個不管有沒有quarterLabel
+        // 都是用同一套「每年重複」的日期運算，quarterLabel 不參與計算）。
+        quarterLabel: r.cd.quarterLabel || null,
         days, direction, targetMs: r.targetMs,
         linkKind: r.cd.linkKind || '', linkId: r.cd.linkId || null,
       };
-      if (r.cd.repeatWeekly) {
+      if (r.cd.repeatMonthly) {
+        // 這次新增：每月重複只需要「每個月的第幾天」，不需要年/月（跟每週重複只需要weekday同理）。
+        base.monthDay = r.cd.d;
+      } else if (r.cd.repeatWeekly) {
         base.weekday = dowOfYmd(r.cd.y, r.cd.m, r.cd.d);
       } else if (r.cd.calendarType === 'lunar') {
         base.lunarM = r.cd.lunarM;
@@ -2586,4 +2746,6 @@ export const __TEST__ = {
   // （handleCountdownCommand／cdDaysInfo／listCountdownsWithIds 上面已經匯出過，不重複列）
   lunarToSolar, solarToLunar, lunarLeapMonthOf, lunarYearDays,
   fmtGanzhiYear, fmtLunarMonth, fmtLunarDay, dowOfYmd, nextWeekdayMs, newCountdownSkeleton,
+  // 這次新增：倒數日的每日／每月／每季重複
+  nextMonthlyMs,
 };
