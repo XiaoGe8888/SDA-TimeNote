@@ -337,6 +337,12 @@ const RE_EVT_COMPLETE = /^完成行程\s*#(\d+)$/;
 
 /** #11 修改行程時間／刪除行程 */
 const RE_EVT_SET_TIME = /^修改行程\s*#(\d+)\s*時間改為\s*(\d{1,2}):(\d{2})$/;
+// 這次新增：改標題／改日期——行事曆原本只能改時間（時分），標題打錯字或日期訂錯都只能
+// 刪除重建，這裡補上這兩個欄位。改日期刻意只動日期、保留原本的時分不變（跟「改時間」
+// 只動時分、保留原本日期不變是對稱的做法），這樣使用者只需要記兩個各自獨立的指令，
+// 不用每次都把完整的「日期+時間」一起重打一次。
+const RE_EVT_SET_TITLE = /^修改行程\s*#(\d+)\s*標題改為\s*(.+)$/s;
+const RE_EVT_SET_DATE = /^修改行程\s*#(\d+)\s*日期改為\s*(\d{4})-(\d{2})-(\d{2})$/;
 const RE_EVT_DELETE = /^刪除行程\s*#(\d+)$/;
 
 /** #12 綁定地點 */
@@ -452,6 +458,17 @@ async function handleEventCommand(text, ctx) {
       const base = ev.startAtMs != null ? msToTaipeiParts(ev.startAtMs) : nowTaipeiParts();
       ev.startAtMs = taipeiPartsToMs(base.y, base.m, base.d, +hh, +mi);
     }, '已更新時間');
+  }
+  if ((m = text.match(RE_EVT_SET_TITLE))) {
+    return updateEventField(ctx, +m[1], (ev) => { ev.title = m[2].trim(); }, '已修改標題');
+  }
+  if ((m = text.match(RE_EVT_SET_DATE))) {
+    const [, idStr, y, mo, d] = m;
+    return updateEventField(ctx, +idStr, (ev) => {
+      // 只換日期、保留原本的時分（跟上面「改時間」只換時分、保留原本日期是對稱的做法）。
+      const base = ev.startAtMs != null ? msToTaipeiParts(ev.startAtMs) : nowTaipeiParts();
+      ev.startAtMs = taipeiPartsToMs(+y, +mo, +d, base.hh, base.mm);
+    }, '已更新日期');
   }
   if ((m = text.match(RE_EVT_SET_LOCATION))) {
     return updateEventField(ctx, +m[1], (ev) => { ev.location = m[2].trim(); }, '已設定地點');
@@ -777,6 +794,9 @@ const RE_TODO_DIGEST_YEAR = /^待辦年報$/; // 這次新增
 const RE_TODO_COMPLETE = /^完成待辦\s*#(\d+)$/;
 const RE_TODO_SET_STATUS = /^待辦\s*#(\d+)\s*改[為回]\s*(.+)$/;
 const RE_TODO_SET_DUE = /^修改待辦\s*#(\d+)\s*期限改為\s*(\d{4})-(\d{2})-(\d{2})$/;
+// 這次新增：改標題——待辦原本可以改狀態／期限／每日重複，唯獨標題打錯字之後只能刪除重建，
+// 這裡補上跟倒數日(RE_CD_SET_TITLE)、記事(RE_NOTE_SET_CONTENT)同一種「修改OO #id 標題改為」寫法。
+const RE_TODO_SET_TITLE = /^修改待辦\s*#(\d+)\s*標題改為\s*(.+)$/s;
 const RE_TODO_DELETE = /^刪除待辦\s*#(\d+)$/;
 // 這次新增：切換「每日重複」。只有開／關兩個指令，沒有做成「待辦 #id 改為每日」
 // 這種跟 RE_TODO_SET_STATUS 共用一條規則的形狀，是刻意的——repeat 跟 status 是
@@ -862,6 +882,9 @@ async function handleTodoCommand(text, ctx) {
       t.dueAtMs = taipeiPartsToMs(+y, +mo, +d, 0, 0);
       t.hasDueTime = false;
     }, '已更新期限');
+  }
+  if ((m = text.match(RE_TODO_SET_TITLE))) {
+    return updateTodoField(ctx, +m[1], (t) => { t.title = m[2].trim(); }, '已修改標題');
   }
   if ((m = text.match(RE_TODO_TO_EVENT))) {
     return convertTodoToEvent(ctx, +m[1], +m[2], +m[3], +m[4], +m[5], +m[6]);
@@ -1236,6 +1259,13 @@ const RE_CD_SET_REPEAT_MONTHLY = /^倒數日\s*#(\d+)\s*設為每月重複$/;
 const RE_CD_SET_REPEAT_WEEKLY = /^倒數日\s*#(\d+)\s*設為每週重複$/;
 const RE_CD_CANCEL_REPEAT = /^倒數日\s*#(\d+)\s*取消重複$/;
 const RE_CD_SET_TITLE = /^修改倒數日\s*#(\d+)\s*標題改為\s*(.+)$/s;
+// 這次新增：改日期——倒數日原本只能改標題／重複模式，日期訂錯了只能刪除重建。
+// 農曆跟國曆是兩種分開的指令（格式本來就長得不一樣，跟建立時 RE_CD_CREATE_LUNAR／
+// RE_CD_CREATE 兩個指令分開是同一個道理），下面 handler 另外會檢查「這筆倒數日本身
+// 是不是對應的日曆類型」「是不是每日重複（沒有日期可以改）」，用錯格式會得到清楚的
+// 錯誤訊息，不會悄悄存入不會生效的值。
+const RE_CD_SET_DATE_LUNAR = /^修改倒數日\s*#(\d+)\s*日期改為\s*農曆\s*(閏)?(\d{1,2})月(\d{1,2})日?$/s;
+const RE_CD_SET_DATE_SOLAR = /^修改倒數日\s*#(\d+)\s*日期改為\s*(\d{4})-(\d{2})-(\d{2})$/;
 const RE_CD_DELETE = /^刪除倒數日\s*#(\d+)$/;
 const RE_CD_LINK = /^將倒數日\s*#(\d+)\s*關聯到(行事曆|記事)\s*#(\d+)$/;
 
@@ -1513,6 +1543,47 @@ async function handleCountdownCommand(text, ctx) {
   }
   if ((m = text.match(RE_CD_SET_TITLE))) {
     return updateCountdownField(ctx, +m[1], (cd) => { cd.title = m[2].trim(); }, '已修改標題');
+  }
+  // 這次新增：改日期（農曆格式）。要先查出這筆記錄本身才能檢查「是不是農曆類型」「是不是
+  // 每日重複」，所以不透過 updateCountdownField（它沒有「驗證失敗就提前回覆錯誤訊息、
+  // 不要寫入」的機制，只會無條件執行mutate後存檔）——這裡直接讀取/判斷/寫入，
+  // 跟上面 RE_CD_CREATE_LUNAR 建立時的驗證、換算邏輯完全一致。
+  if ((m = text.match(RE_CD_SET_DATE_LUNAR))) {
+    const [, idStr, leapFlag, lmStr, ldStr] = m;
+    const id = +idStr, lm = +lmStr, ld = +ldStr, lunarLeap = !!leapFlag;
+    const cd = await getRecord(kv, 'cd', scope, id);
+    if (!cd) return textReply(`找不到倒數日 #${id}（可能已被刪除或編號錯誤）`);
+    if (cd.repeatDaily) return textReply(`倒數日 #${id} 是每日重複（其實是每天的提醒），沒有日期可以修改。`);
+    if (cd.calendarType !== 'lunar') {
+      return textReply(`倒數日 #${id} 不是農曆類型，不能用「農曆」格式改日期。請改用「修改倒數日 #${id} 日期改為 YYYY-MM-DD」（國曆格式）。`);
+    }
+    const todayP = nowTaipeiParts();
+    const todayLunar = solarToLunar(todayP.y, todayP.m, todayP.d);
+    const anchorSolar = todayLunar
+      && (lunarToSolar(todayLunar.year, lm, ld, lunarLeap) || lunarToSolar(todayLunar.year, lm, ld, false));
+    if (!anchorSolar) {
+      return textReply(`農曆${lunarLeap ? '閏' : ''}${fmtLunarMonth(lm)}${fmtLunarDay(ld)}不是有效的農曆日期，請確認月份／日期是否正確。`);
+    }
+    cd.lunarM = lm; cd.lunarD = ld; cd.lunarLeap = lunarLeap;
+    cd.y = anchorSolar.y; cd.m = anchorSolar.m; cd.d = anchorSolar.d;
+    cd.updatedAt = nowIsoTaipei();
+    await putRecord(kv, 'cd', scope, id, cd);
+    return textReply(`已修改日期：\n${fmtCountdownLine(id, cd, todayP)}`);
+  }
+  if ((m = text.match(RE_CD_SET_DATE_SOLAR))) {
+    const [, idStr, yStr, moStr, dStr] = m;
+    const id = +idStr;
+    const cd = await getRecord(kv, 'cd', scope, id);
+    if (!cd) return textReply(`找不到倒數日 #${id}（可能已被刪除或編號錯誤）`);
+    if (cd.repeatDaily) return textReply(`倒數日 #${id} 是每日重複（其實是每天的提醒），沒有日期可以修改。`);
+    if (cd.calendarType === 'lunar') {
+      return textReply(`倒數日 #${id} 是農曆類型，不能用國曆格式改日期。請改用「修改倒數日 #${id} 日期改為 農曆M月D日」。`);
+    }
+    cd.y = +yStr; cd.m = +moStr; cd.d = +dStr;
+    cd.updatedAt = nowIsoTaipei();
+    await putRecord(kv, 'cd', scope, id, cd);
+    const todayP = nowTaipeiParts();
+    return textReply(`已修改日期：\n${fmtCountdownLine(id, cd, todayP)}`);
   }
   if ((m = text.match(RE_CD_LINK))) {
     const [, idStr, kindLabel, linkIdStr] = m;
@@ -2674,10 +2745,18 @@ async function handleInternalDispatch(request, env) {
   try { body = JSON.parse(await request.text()); } catch { return new Response('bad request', { status: 400 }); }
   const text = body && body.text;
   const source = body && body.source;
+  // 這次新增：postback——網頁版「刪除」二次確認用。刪除指令一律先回傳LINE confirm
+  // template（鐵律，安全考量），使用者點「確認刪除」/「取消」在真正的LINE對話裡
+  // 其實是送出一個postback事件（data帶著{a,t}token），不是文字訊息。網頁版要做到
+  // 同一套二次確認，就需要能送出postback形狀的事件，不能只送text——這裡讓body.postback
+  // （送 postback.data 那段 JSON 字串）跟 text／webList 並列成第三種輸入形狀，直接
+  // 餵給下面跟真正LINE postback事件完全相同的 handleSingleEvent 路徑（type:'postback'），
+  // 共用同一套 pending-token＋requesterId比對的安全檢查，不是另外開一條較寬鬆的後門。
+  const postback = body && body.postback;
   // 這次新增：webList 白名單加上 'event'（給網頁版「行事曆」分頁用）。
   const WEB_LIST_KINDS = { todo: 'todo_cards', note: 'note_cards', countdown: 'countdown_cards', event: 'event_cards' };
   const webList = body && Object.prototype.hasOwnProperty.call(WEB_LIST_KINDS, body.webList) ? body.webList : '';
-  if (!source || !source.type || (!text && !webList)) {
+  if (!source || !source.type || (!text && !webList && !postback)) {
     return new Response(JSON.stringify({ handled: false }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
   if (webList) {
@@ -2689,7 +2768,9 @@ async function handleInternalDispatch(request, env) {
       return new Response(JSON.stringify({ handled: false, error: 'internal error' }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
   }
-  const event = { type: 'message', message: { type: 'text', text, mention: body.mention }, source };
+  const event = postback
+    ? { type: 'postback', postback: { data: postback }, source }
+    : { type: 'message', message: { type: 'text', text, mention: body.mention }, source };
   // origin 用「這支 Worker 自己被打進來的網址」算出來（SDA 轉送時，打的也是
   // 這支 calnote Worker 的 /internal/dispatch，不是 SDA 自己的網址），待辦清單
   // 卡片裡的圖示網址才能正確組出來，不用另外寫死網域。
