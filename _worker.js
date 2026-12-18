@@ -2618,6 +2618,41 @@ async function buildWebCards(kind, ctx) {
       return base;
     });
   }
+  // 這次新增：給網頁版「行事曆」分頁用的結構化卡片資料。
+  // 跟待辦一樣，已標記完成（status==='已完成'）的從清單消失。
+  // 日期範圍刻意用「那一天」（忽略時分）跟「今天」比較，不是比對精確的當下時刻——這樣
+  // 「今天9點的會議」就算現在已經是下午3點，當天都還是會留在清單上（方便事後補點
+  // 「完成」），只有日期真的跨過午夜之後才會從這個畫面消失；跟既有「行事曆」空白查詢指令
+  // （RE_EVT_QUERY_BARE，所有未來行程，精確比對當下時刻）是刻意不同的兩套範圍，各自適合
+  // 不同情境，不是疏忽。
+  if (kind === 'event') {
+    const rows = await listEventsWithIds(kv, scope);
+    const todayP = nowTaipeiParts();
+    const todayMs = taipeiPartsToMs(todayP.y, todayP.m, todayP.d, 0, 0);
+    const withDay = rows.map((r) => {
+      let targetDayMs = null;
+      if (r.ev.startAtMs != null) {
+        const p = msToTaipeiParts(r.ev.startAtMs);
+        targetDayMs = taipeiPartsToMs(p.y, p.m, p.d, 0, 0);
+      }
+      return { ...r, targetDayMs };
+    });
+    const open = withDay.filter((r) => r.ev.status !== '已完成' && (r.targetDayMs == null || r.targetDayMs >= todayMs));
+    open.sort((a, b) => (a.ev.startAtMs ?? Infinity) - (b.ev.startAtMs ?? Infinity));
+    return open.map((r) => ({
+      id: r.id,
+      title: r.ev.title || '',
+      status: r.ev.status || '',
+      startAtMs: r.ev.startAtMs,
+      location: r.ev.location || '',
+      note: r.ev.note || '',
+      urgent: !!r.ev.urgent,
+      // 跟「那一天」距離今天幾天（忽略時分），篩選範圍已經排除「那一天」在今天之前的情況，
+      // 所以這裡一定 >=0（0代表就是今天）；沒設定時間（理論上不會發生，RE_EVT_CREATE
+      // 強制要求時間，這裡只是防禦寫法）就給 null。
+      days: r.targetDayMs == null ? null : Math.round((r.targetDayMs - todayMs) / 86400000),
+    }));
+  }
   return [];
 }
 
@@ -2639,8 +2674,8 @@ async function handleInternalDispatch(request, env) {
   try { body = JSON.parse(await request.text()); } catch { return new Response('bad request', { status: 400 }); }
   const text = body && body.text;
   const source = body && body.source;
-  // 這次新增：webList 白名單加上 'countdown'（給網頁版「倒數日」分頁用）。
-  const WEB_LIST_KINDS = { todo: 'todo_cards', note: 'note_cards', countdown: 'countdown_cards' };
+  // 這次新增：webList 白名單加上 'event'（給網頁版「行事曆」分頁用）。
+  const WEB_LIST_KINDS = { todo: 'todo_cards', note: 'note_cards', countdown: 'countdown_cards', event: 'event_cards' };
   const webList = body && Object.prototype.hasOwnProperty.call(WEB_LIST_KINDS, body.webList) ? body.webList : '';
   if (!source || !source.type || (!text && !webList)) {
     return new Response(JSON.stringify({ handled: false }), { status: 200, headers: { 'content-type': 'application/json' } });
