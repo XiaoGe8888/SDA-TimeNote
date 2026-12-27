@@ -1891,17 +1891,266 @@ function replyNextWeekday(weeksAhead, targetDow) {
 }
 
 // ---------------------------------------------------------------
+// 指令解析：抽籤（Draw）—— 這次新增
+//
+// 兩種題目類型，統一成同一種資料結構（type + options），不另外做一套
+// 「誰來做」專用的資料模型：
+//   - type:'who'（誰來做類）：固定在「兩人」之間抽一個，這兩人的稱呼不是
+//     存在題目本身上，而是整個 scope 共用一組「預設兩人稱呼」設定（見
+//     getDrawNames／setDrawNames），改一次稱呼、所有「誰來做」類題目都
+//     立刻套用新稱呼，不用逐題修改。
+//   - type:'pick'（選一個類）：題目自帶一份選項清單（options，字串陣列），
+//     從清單裡隨機抽一個。
+//
+// 「自己寫一題」如果沒有額外帶選項，預設當成 type:'who'（兩人模式）；
+// 帶了「選項:A/B/C」才是 type:'pick'（清單模式）——跟使用者看到的截圖
+// 畫面「抽你們兩個，或把選項放進籤筒」兩種模式精神一致。
+// ---------------------------------------------------------------
+
+const RE_DRAW_MENU = /^抽籤選單$/;
+const RE_DRAW_QUERY = /^抽籤清單$/;
+const RE_DRAW_PICK_ID = /^抽籤\s*#(\d+)$/;
+const RE_DRAW_PICK_TITLE = /^抽籤\s+(.+)$/s;
+/** 「新增抽籤 標題 選項:A/B/C」——要先比對這條（type:'pick'），比對不到才落到下面
+ *  沒有選項的寬鬆版本（type:'who'），不然「選項:」後面的內容會被寬鬆版本整段吃進標題。 */
+const RE_DRAW_CREATE_LIST = /^新增抽籤\s+(.+?)\s*選項[:：]\s*(.+)$/s;
+const RE_DRAW_CREATE_PAIR = /^新增抽籤\s+(.+)$/s;
+const RE_DRAW_SET_TITLE = /^修改抽籤\s*#(\d+)\s*標題改為\s*(.+)$/s;
+const RE_DRAW_SET_OPTIONS = /^修改抽籤\s*#(\d+)\s*選項改為\s*(.+)$/s;
+const RE_DRAW_DELETE = /^刪除抽籤\s*#(\d+)$/;
+const RE_DRAW_SET_NAMES = /^設定抽籤稱呼\s+(.+)$/s;
+
+const DRAW_PATTERNS = [
+  RE_DRAW_MENU, RE_DRAW_QUERY, RE_DRAW_PICK_ID, RE_DRAW_PICK_TITLE,
+  RE_DRAW_CREATE_LIST, RE_DRAW_CREATE_PAIR, RE_DRAW_SET_TITLE, RE_DRAW_SET_OPTIONS,
+  RE_DRAW_DELETE, RE_DRAW_SET_NAMES,
+];
+
+/** 選項清單一律用「、」「/」「,」「，」其中之一分隔，trim 後丟掉空字串 */
+function splitDrawOptions(raw) {
+  return String(raw || '').split(/[、/,，]/).map((s) => s.trim()).filter(Boolean);
+}
+
+function newDrawSkeleton(type, title, options) {
+  const ts = nowIsoTaipei();
+  return { type, title, options: options || null, lastResult: null, lastDrawnAt: null, createdAt: ts, updatedAt: ts };
+}
+
+function fmtDrawLine(id, rec) {
+  let line = `#${id} ${rec.title || ''}`;
+  if (rec.type === 'pick' && Array.isArray(rec.options)) {
+    line += `\n選項：${rec.options.join('、')}`;
+  }
+  if (rec.lastResult) {
+    line += `\n上次抽到：${rec.lastResult}`;
+  }
+  return line;
+}
+
+async function listDrawsWithIds(kv, scope) {
+  const prefix = `draw:${scope}:`;
+  const out = [];
+  let cursor;
+  do {
+    const page = await kv.list({ prefix, cursor });
+    for (const k of page.keys) {
+      const raw = await kv.get(k.name);
+      if (!raw) continue;
+      const id = k.name.slice(prefix.length);
+      try { out.push({ id, draw: JSON.parse(raw) }); } catch { /* 忽略壞資料 */ }
+    }
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  return out;
+}
+
+async function findDrawIdByTitle(kv, scope, title) {
+  const target = String(title || '').trim();
+  const rows = await listDrawsWithIds(kv, scope);
+  const hit = rows.find((r) => (r.draw.title || '').trim() === target);
+  return hit ? hit.id : null;
+}
+
+/** 「誰來做」類題目共用的兩人稱呼——是 scope 層級的單一設定，不是掛在某一筆
+ *  抽籤題目底下，所以不走 kind:'draw' 的 record 系統，獨立用一把 KV key。 */
+function drawNamesKey(scope) { return `drawnames:${scope}`; }
+
+async function getDrawNames(kv, scope) {
+  const raw = await kv.get(drawNamesKey(scope));
+  if (!raw) return { a: '我', b: '你' };
+  try {
+    const parsed = JSON.parse(raw);
+    return { a: parsed.a || '我', b: parsed.b || '你' };
+  } catch {
+    return { a: '我', b: '你' };
+  }
+}
+
+async function setDrawNames(kv, scope, a, b) {
+  await kv.put(drawNamesKey(scope), JSON.stringify({ a, b, updatedAt: nowIsoTaipei() }));
+}
+
+/** 比照截圖畫面預先準備好的10個常用題目：8個「誰來做」類＋2個「選一個」類。
+ *  只有在這個 scope「從來沒有任何抽籤題目」時才會自動建立（且僅建立這一次），
+ *  建立之後就是普通的一筆資料，使用者可以自由修改／刪除，不會被鎖住或每次都重建。 */
+const DRAW_PRESETS = [
+  { type: 'who', title: '誰洗碗' },
+  { type: 'who', title: '誰買單' },
+  { type: 'who', title: '誰倒垃圾' },
+  { type: 'who', title: '誰洗衣服' },
+  { type: 'who', title: '誰先洗澡' },
+  { type: 'who', title: '誰去買宵夜' },
+  { type: 'who', title: '誰選電影' },
+  { type: 'who', title: '誰被按摩' },
+  { type: 'pick', title: '等等吃什麼', options: ['牛肉麵', '鹹酥雞', '日式咖哩', '火鍋', '早餐店', '隨便，你決定'] },
+  { type: 'pick', title: '週末去哪裡', options: ['海邊', '爬山', '逛街', '在家耍廢', '看電影', '找家新餐廳'] },
+];
+
+async function ensureDrawPresets(kv, scope) {
+  const existing = await listRecords(kv, 'draw', scope);
+  if (existing.length > 0) return;
+  for (const preset of DRAW_PRESETS) {
+    const id = await nextId(kv, scope, 'draw');
+    await putRecord(kv, 'draw', scope, id, newDrawSkeleton(preset.type, preset.title, preset.options));
+  }
+}
+
+async function updateDrawField(ctx, id, mutate, okLabel) {
+  const { kv, scope } = ctx;
+  const rec = await getRecord(kv, 'draw', scope, id);
+  if (!rec) return textReply(`找不到抽籤題目 #${id}（可能已被刪除或編號錯誤）`);
+  mutate(rec);
+  rec.updatedAt = nowIsoTaipei();
+  await putRecord(kv, 'draw', scope, id, rec);
+  return textReply(`${okLabel}：\n${fmtDrawLine(id, rec)}`);
+}
+
+/** 真正「抽」的動作：type:'who' 用目前的兩人稱呼當選項，type:'pick' 用題目自己
+ *  存的選項清單；抽到的結果連同時間一起存回這筆題目（lastResult／lastDrawnAt），
+ *  給「最近抽過」清單跟卡片上的「上次抽到」用。 */
+async function drawFromTemplate(ctx, id) {
+  const { kv, scope } = ctx;
+  const rec = await getRecord(kv, 'draw', scope, id);
+  if (!rec) return textReply(`找不到抽籤題目 #${id}（可能已被刪除或編號錯誤）`);
+  let options;
+  if (rec.type === 'who') {
+    const names = await getDrawNames(kv, scope);
+    options = [names.a, names.b];
+  } else {
+    options = Array.isArray(rec.options) ? rec.options.filter(Boolean) : [];
+  }
+  if (options.length < 2) {
+    return textReply(`「${rec.title}」目前選項不足兩個，沒辦法抽籤。`);
+  }
+  const picked = options[Math.floor(Math.random() * options.length)];
+  rec.lastResult = picked;
+  rec.lastDrawnAt = nowIsoTaipei();
+  rec.updatedAt = nowIsoTaipei();
+  await putRecord(kv, 'draw', scope, id, rec);
+  return textReply(`🎉 ${rec.title}\n👉 ${picked}`);
+}
+
+async function queryDraws(ctx) {
+  const { kv, scope } = ctx;
+  const rows = await listDrawsWithIds(kv, scope);
+  rows.sort((a, b) => {
+    if (a.draw.type !== b.draw.type) return a.draw.type === 'who' ? -1 : 1;
+    const aT = a.draw.lastDrawnAt || '', bT = b.draw.lastDrawnAt || '';
+    if (aT !== bT) return bT.localeCompare(aT);
+    return Number(a.id) - Number(b.id);
+  });
+  return drawCarouselReply(ctx, rows, '抽籤清單');
+}
+
+async function handleDrawCommand(text, ctx) {
+  const { kv, scope } = ctx;
+  // 先做便宜的regex比對，確定真的是抽籤相關指令才做任何KV動作（含下面的「自動補預設
+  // 題目」），避免每一則不相干的訊息（最後都會落到這個handler被呼叫一次）都白白多一次
+  // KV掃描。
+  if (!DRAW_PATTERNS.some((re) => re.test(text))) return null;
+  await ensureDrawPresets(kv, scope);
+  let m;
+
+  if (RE_DRAW_MENU.test(text)) return flexMessage('抽籤選單', drawMenuBubble(ctx));
+  if (RE_DRAW_QUERY.test(text)) return queryDraws(ctx);
+
+  if ((m = text.match(RE_DRAW_SET_NAMES))) {
+    const parts = splitDrawOptions(m[1]);
+    if (parts.length !== 2) {
+      return textReply('設定抽籤稱呼的格式要剛好兩個稱呼，用「/」分開，例如：設定抽籤稱呼 小明/小華');
+    }
+    await setDrawNames(kv, scope, parts[0], parts[1]);
+    return textReply(`已設定「誰來做」類型的抽籤稱呼：${parts[0]} / ${parts[1]}\n（之後抽「誰洗碗」這類題目都會用這組稱呼來抽）`);
+  }
+
+  // 先比對更specific的「修改」「刪除」指令，避免被下面寬鬆的「新增抽籤」或
+  // 「抽籤 標題」規則誤吃。
+  if ((m = text.match(RE_DRAW_SET_TITLE))) {
+    return updateDrawField(ctx, +m[1], (d) => { d.title = m[2].trim(); }, '已修改標題');
+  }
+  if ((m = text.match(RE_DRAW_SET_OPTIONS))) {
+    const id = +m[1];
+    const rec = await getRecord(kv, 'draw', scope, id);
+    if (!rec) return textReply(`找不到抽籤題目 #${id}（可能已被刪除或編號錯誤）`);
+    if (rec.type === 'who') {
+      return textReply(`抽籤題目 #${id}「${rec.title}」是「誰來做」類型，選項固定是目前設定的兩人稱呼，不能個別修改選項。如果想改稱呼，請用「設定抽籤稱呼 名稱1/名稱2」。`);
+    }
+    const options = splitDrawOptions(m[2]);
+    if (options.length < 2) {
+      return textReply('選項至少要有兩個，用「/」分開，例如：修改抽籤 #3 選項改為 牛肉麵/鹹酥雞/火鍋');
+    }
+    rec.options = options;
+    rec.updatedAt = nowIsoTaipei();
+    await putRecord(kv, 'draw', scope, id, rec);
+    return textReply(`已修改選項：\n${fmtDrawLine(id, rec)}`);
+  }
+  if ((m = text.match(RE_DRAW_DELETE))) {
+    return requestDeleteConfirm(ctx, 'draw', +m[1]);
+  }
+  if ((m = text.match(RE_DRAW_PICK_ID))) {
+    return drawFromTemplate(ctx, +m[1]);
+  }
+  if ((m = text.match(RE_DRAW_CREATE_LIST))) {
+    const title = m[1].trim();
+    const options = splitDrawOptions(m[2]);
+    if (!title) return textReply('請輸入題目名稱，例如：新增抽籤 等等吃什麼 選項:牛肉麵/鹹酥雞/火鍋');
+    if (options.length < 2) return textReply('選項至少要有兩個，用「/」分開，例如：新增抽籤 等等吃什麼 選項:牛肉麵/鹹酥雞/火鍋');
+    const id = await nextId(kv, scope, 'draw');
+    const rec = newDrawSkeleton('pick', title, options);
+    await putRecord(kv, 'draw', scope, id, rec);
+    return textReply(`已新增抽籤題目 #${id}（選一個類型）：\n${fmtDrawLine(id, rec)}`);
+  }
+  if ((m = text.match(RE_DRAW_CREATE_PAIR))) {
+    const title = m[1].trim();
+    if (!title) return textReply('請輸入題目名稱，例如：新增抽籤 誰洗碗');
+    const id = await nextId(kv, scope, 'draw');
+    const rec = newDrawSkeleton('who', title, null);
+    await putRecord(kv, 'draw', scope, id, rec);
+    return textReply(`已新增抽籤題目 #${id}（誰來做類型）：\n${fmtDrawLine(id, rec)}`);
+  }
+  if ((m = text.match(RE_DRAW_PICK_TITLE))) {
+    const title = m[1].trim();
+    const id = await findDrawIdByTitle(kv, scope, title);
+    if (id == null) return textReply(`找不到「${title}」這個抽籤題目，可以先用「新增抽籤 ${title}」建立，或輸入「抽籤清單」看看現有的題目。`);
+    return drawFromTemplate(ctx, id);
+  }
+
+  return null;
+}
+
+// ---------------------------------------------------------------
 // 高風險操作：刪除二次確認（鐵律：必須先回傳預覽確認卡片，點擊允許後才執行）
 // ---------------------------------------------------------------
 
 const PENDING_TTL_SEC = 5 * 60; // 5 分鐘，與規格 #72 的復原時間窗一致
-const KIND_LABELS = { evt: '行程', note: '記事', todo: '待辦', cd: '倒數日' };
+const KIND_LABELS = { evt: '行程', note: '記事', todo: '待辦', cd: '倒數日', draw: '抽籤' };
 
 function fmtRecordLine(kind, id, rec) {
   if (kind === 'evt') return fmtEventLine(id, rec);
   if (kind === 'note') return fmtNoteLine(id, rec);
   if (kind === 'todo') return fmtTodoLine(id, rec);
   if (kind === 'cd') return fmtCountdownLine(id, rec, nowTaipeiParts());
+  if (kind === 'draw') return fmtDrawLine(id, rec);
   return `#${id}`;
 }
 
@@ -1958,6 +2207,15 @@ async function handlePostback(dataStr, ctx) {
   }
   if (data.a === 'note_delreq') {
     return requestDeleteConfirm(ctx, 'note', data.id);
+  }
+  // 這次新增：抽籤卡片（drawBubble）上的「🎲 抽籤」／「刪除」按鈕，同一套道理——
+  // 「抽」本身沒有破壞性（只是把結果存回題目本身，原本的題目設定不會不見），直接執行；
+  // 「刪除」一樣先走二次確認，不走較寬鬆的另一套。
+  if (data.a === 'draw_pick') {
+    return drawFromTemplate(ctx, data.id);
+  }
+  if (data.a === 'draw_delreq') {
+    return requestDeleteConfirm(ctx, 'draw', data.id);
   }
 
   if (!data.t) return null;
@@ -2454,6 +2712,70 @@ function datecalcMenuBubble(ctx) {
   };
 }
 
+/** 抽籤題目卡片——比照待辦/記事既有的「footer兩顆按鈕」版式。「🎲 抽籤」「刪除」
+ *  兩顆按鈕都帶 displayText，網頁版才能把按鈕點擊安全轉譯成等效的文字指令
+ *  （見 timenote.html 的 wireAction 說明），跟 todoBubble／noteBubble 同一套做法。 */
+function drawBubble(ctx, id, rec) {
+  const body = [];
+  body.push({ type: 'text', text: rec.title || '', weight: 'bold', size: 'md', color: BRAND_TEXT, wrap: true });
+  body.push({ type: 'text', text: rec.type === 'who' ? '👥 誰來做' : '🗳️ 選一個', size: 'xs', color: BRAND_SUBTLE });
+  if (rec.lastResult) {
+    body.push({ type: 'text', text: `上次抽到：${rec.lastResult}`, size: 'sm', color: BRAND_TEXT, wrap: true });
+  }
+  body.push({ type: 'text', text: `#${id}`, size: 'xxs', color: BRAND_SUBTLE });
+
+  const footerButtons = [
+    iconButtonBox(ctx, {
+      slug: 'draw_menu', text: '🎲 抽籤',
+      action: { type: 'postback', label: '抽籤', data: JSON.stringify({ a: 'draw_pick', id }), displayText: `抽籤 #${id}` },
+    }),
+    iconButtonBox(ctx, {
+      slug: 'todo_delete', text: '刪除',
+      action: { type: 'postback', label: '刪除', data: JSON.stringify({ a: 'draw_delreq', id }), displayText: `刪除抽籤 #${id}` },
+    }),
+  ];
+
+  return {
+    type: 'bubble', size: 'kilo',
+    body: { type: 'box', layout: 'vertical', spacing: 'sm', paddingAll: '12px', contents: body },
+    footer: { type: 'box', layout: 'horizontal', spacing: 'sm', paddingAll: '8px', contents: footerButtons },
+  };
+}
+
+const DRAW_CAROUSEL_MAX = 10;
+
+function drawCarouselReply(ctx, rows, label) {
+  if (rows.length === 0) return textReply(`${label}：目前沒有任何題目`);
+  const shown = rows.slice(0, DRAW_CAROUSEL_MAX);
+  const bubbles = shown.map((r) => drawBubble(ctx, r.id, r.draw));
+  const more = rows.length > DRAW_CAROUSEL_MAX ? `，僅顯示前${DRAW_CAROUSEL_MAX}筆` : '';
+  return flexMessage(`${label}（共 ${rows.length} 筆）${more}`, { type: 'carousel', contents: bubbles });
+}
+
+/** 抽籤選單——比照待辦選單同一套「紀錄／查詢／功能選單」3顆按鈕。「紀錄」預填
+ *  「新增抽籤 」，使用者接著打題目名稱（兩人模式）或「標題 選項:A/B」（清單模式）。 */
+function drawMenuBubble(ctx) {
+  const row = (slug, text, action) => iconButtonBox(ctx, { slug, text, action });
+  return {
+    type: 'bubble', size: 'kilo',
+    header: {
+      type: 'box', layout: 'horizontal', spacing: 'sm', alignItems: 'center', paddingAll: '12px',
+      contents: [
+        { type: 'image', url: iconUrl(ctx, 'draw_menu'), size: '22px', flex: 0, aspectMode: 'fit' },
+        { type: 'text', text: '抽籤', weight: 'bold', size: 'lg', color: BRAND_TEXT },
+      ],
+    },
+    body: {
+      type: 'box', layout: 'vertical', spacing: 'sm', paddingAll: '12px',
+      contents: [
+        row('draw_menu', '紀錄', { type: 'postback', label: '紀錄', data: JSON.stringify({ a: 'noop' }), inputOption: 'openKeyboard', fillInText: '新增抽籤 ' }),
+        row('todo_query', '查詢', msgTextAction('查詢', '抽籤清單')),
+        row('todo_menu', '功能選單', msgTextAction('功能選單', '時光筆記')),
+      ],
+    },
+  };
+}
+
 async function lineReply(replyToken, messages, env) {
   if (!messages || messages.length === 0) return;
   await fetch('https://api.line.me/v2/bot/message/reply', {
@@ -2527,6 +2849,7 @@ function timeNoteMainMenuBubble(ctx) {
         row('note_menu', '記事選單', msgTextAction('記事選單', '記事選單')),
         row('cd_menu', '倒數日選單', msgTextAction('倒數日選單', '倒數日選單')),
         row('dc_menu', '日期計算選單', msgTextAction('日期計算選單', '日期計算選單')),
+        row('draw_menu', '抽籤選單', msgTextAction('抽籤選單', '抽籤選單')), // 這次新增
       ],
     },
   };
@@ -2568,6 +2891,7 @@ async function handleSingleEvent(event, env, origin) {
     if (!reply) reply = await handleTodoCommand(cmdText, ctx);
     if (!reply) reply = await handleCountdownCommand(cmdText, ctx);
     if (!reply) reply = handleDateCalcCommand(cmdText, ctx); // 計算本身無狀態，不吃 kv/scope；ctx 只給「日期計算選單」組圖示網址跟預填今天日期用
+    if (!reply) reply = await handleDrawCommand(cmdText, ctx); // 這次新增：抽籤
     return reply; // 沒有任何指令比對成功 → null，不回覆（避免群組洗版）
   }
 
@@ -2724,6 +3048,29 @@ async function buildWebCards(kind, ctx) {
       days: r.targetDayMs == null ? null : Math.round((r.targetDayMs - todayMs) / 86400000),
     }));
   }
+  // 這次新增：給網頁版「抽籤」分頁用的結構化卡片資料。跟其他4個分頁不同的是，這個
+  // scope 如果從來沒有任何抽籤題目，會先自動補上10個常用的預設題目（ensureDrawPresets），
+  // 所以網頁版第一次打開「抽籤」分頁時就看得到截圖那種「誰來做／選一個」兩組題目，
+  // 不會是空的——跟 LINE 那邊（handleDrawCommand 也會呼叫同一個函式）看到的是同一份資料。
+  // 「誰來做」類型題目的實際選項（options）是「目前共用兩人稱呼」現算出來的，不是存在
+  // 題目本身，所以這裡額外查一次 getDrawNames 填進每一筆回傳資料。
+  if (kind === 'draw') {
+    await ensureDrawPresets(kv, scope);
+    const rows = await listDrawsWithIds(kv, scope);
+    const names = await getDrawNames(kv, scope);
+    rows.sort((a, b) => {
+      if (a.draw.type !== b.draw.type) return a.draw.type === 'who' ? -1 : 1;
+      return Number(a.id) - Number(b.id);
+    });
+    return rows.map((r) => ({
+      id: r.id,
+      type: r.draw.type,
+      title: r.draw.title || '',
+      options: r.draw.type === 'pick' ? (r.draw.options || []) : [names.a, names.b],
+      lastResult: r.draw.lastResult || '',
+      lastDrawnAt: r.draw.lastDrawnAt || '',
+    }));
+  }
   return [];
 }
 
@@ -2753,16 +3100,22 @@ async function handleInternalDispatch(request, env) {
   // 餵給下面跟真正LINE postback事件完全相同的 handleSingleEvent 路徑（type:'postback'），
   // 共用同一套 pending-token＋requesterId比對的安全檢查，不是另外開一條較寬鬆的後門。
   const postback = body && body.postback;
-  // 這次新增：webList 白名單加上 'event'（給網頁版「行事曆」分頁用）。
-  const WEB_LIST_KINDS = { todo: 'todo_cards', note: 'note_cards', countdown: 'countdown_cards', event: 'event_cards' };
+  // 這次新增：webList 白名單加上 'draw'（給網頁版「抽籤」分頁用）。
+  const WEB_LIST_KINDS = { todo: 'todo_cards', note: 'note_cards', countdown: 'countdown_cards', event: 'event_cards', draw: 'draw_cards' };
   const webList = body && Object.prototype.hasOwnProperty.call(WEB_LIST_KINDS, body.webList) ? body.webList : '';
   if (!source || !source.type || (!text && !webList && !postback)) {
     return new Response(JSON.stringify({ handled: false }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
   if (webList) {
     try {
-      const items = await buildWebCards(webList, { kv: env.CALNOTE_KV, scope: scopeFromSource(source) });
-      return new Response(JSON.stringify({ handled: true, kind: WEB_LIST_KINDS[webList], items }), { status: 200, headers: { 'content-type': 'application/json' } });
+      const scope = scopeFromSource(source);
+      const items = await buildWebCards(webList, { kv: env.CALNOTE_KV, scope });
+      // 這次新增：'draw' 這個kind額外帶一個 meta 欄位（目前「誰來做」類型共用的兩人
+      // 稱呼），讓網頁端在抽籤分頁上可以顯示/修改這組稱呼——即使 items 是空的（例如
+      // 使用者把10個預設題目都刪光了）也查得到目前的稱呼設定。其他4個kind完全不受
+      // 影響：meta 是 undefined，JSON.stringify 會直接省略這個欄位，跟沒加之前一樣。
+      const meta = webList === 'draw' ? { names: await getDrawNames(env.CALNOTE_KV, scope) } : undefined;
+      return new Response(JSON.stringify({ handled: true, kind: WEB_LIST_KINDS[webList], items, meta }), { status: 200, headers: { 'content-type': 'application/json' } });
     } catch (err) {
       console.error('webList 處理失敗', err);
       return new Response(JSON.stringify({ handled: false, error: 'internal error' }), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -2864,4 +3217,9 @@ export const __TEST__ = {
   fmtGanzhiYear, fmtLunarMonth, fmtLunarDay, dowOfYmd, nextWeekdayMs, newCountdownSkeleton,
   // 這次新增：倒數日的每日／每月／每季重複
   nextMonthlyMs,
+  // 這次新增：抽籤（Draw）模組——題目CRUD、抽籤動作、兩人稱呼設定、預設題目、LINE選單/卡片
+  handleDrawCommand, drawFromTemplate, updateDrawField, queryDraws,
+  listDrawsWithIds, findDrawIdByTitle, splitDrawOptions, newDrawSkeleton, fmtDrawLine,
+  getDrawNames, setDrawNames, ensureDrawPresets, DRAW_PRESETS,
+  drawBubble, drawCarouselReply, drawMenuBubble,
 };
