@@ -2770,7 +2770,9 @@ function drawMenuBubble(ctx) {
       contents: [
         row('draw_menu', '紀錄', { type: 'postback', label: '紀錄', data: JSON.stringify({ a: 'noop' }), inputOption: 'openKeyboard', fillInText: '新增抽籤 ' }),
         row('todo_query', '查詢', msgTextAction('查詢', '抽籤清單')),
-        row('todo_menu', '功能選單', msgTextAction('功能選單', '時光筆記')),
+        // 這次移除：原本這裡有「↩️ 功能選單」→送出「時光筆記」的第三顆按鈕。抽籤已經搬到
+        // 主程式「生活工具」裡（不再是時光筆記的模組），時光筆記不是它的入口了，所以這顆
+        // 按鈕拿掉；LINE版可以直接點「工具」圖文選單回去，網頁版生活工具頁有自己的「←」。
       ],
     },
   };
@@ -2849,7 +2851,9 @@ function timeNoteMainMenuBubble(ctx) {
         row('note_menu', '記事選單', msgTextAction('記事選單', '記事選單')),
         row('cd_menu', '倒數日選單', msgTextAction('倒數日選單', '倒數日選單')),
         row('dc_menu', '日期計算選單', msgTextAction('日期計算選單', '日期計算選單')),
-        row('draw_menu', '抽籤選單', msgTextAction('抽籤選單', '抽籤選單')), // 這次新增
+        // 這次移除：「抽籤選單」這一row。抽籤已經搬到主程式「生活工具」，不再是時光筆記
+        // 的模組之一；抽籤本身的資料／指令邏輯（handleDrawCommand等）完全保留不動，只是
+        // 不再從這張「時光筆記」主選單卡片進入。
       ],
     },
   };
